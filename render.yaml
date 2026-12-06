@@ -1,0 +1,74 @@
+# Deploying the backend on Render.
+#
+# This puts up two things: the Express + Socket.io backend, and the Postgres
+# it talks to. It does NOT put up n8n or Ollama, so a deployment from this
+# file signs people in and shows them a working, empty office — no desk will
+# draft anything until those two exist and the webhook variables below point
+# at them.
+#
+# The dashboard is not here either. It is on Vercel, and its vercel.json
+# rewrites /api to this service. That rewrite is load-bearing: the session
+# cookie is SameSite=Lax, so the browser has to believe the API is on the
+# same origin as the page. Point a browser straight at this service's own
+# domain and sign-in will appear to work and then quietly fail.
+services:
+  - type: web
+    name: virtual-office-api
+    runtime: node
+    rootDir: backend
+    plan: free
+    region: singapore
+    buildCommand: npm install --omit=dev
+    # The schema is applied on every boot. It is idempotent by design — the
+    # same property that lets you re-run it over an existing volume — so this
+    # costs a few hundred milliseconds on a cold start and guarantees the
+    # database matches the code that is about to talk to it. A free instance
+    # has no shell to run it from, which is the whole reason it is here.
+    startCommand: node scripts/migrate.js && node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: virtual-office-db
+          property: connectionString
+      - key: NODE_ENV
+        value: production
+      # Render terminates TLS in front of the app, so the app has to be told
+      # to trust it or `secure` cookies are never set.
+      - key: TRUST_PROXY
+        value: "1"
+      - key: COOKIE_SECURE
+        value: "true"
+      # Both of these are the DASHBOARD's origin, not this service's.
+      # PUBLIC_URL is what gets written into the photo URLs a marketplace
+      # fetches, and OAUTH_REDIRECT_BASE has to be somewhere the session
+      # cookie is sent, which means the Vercel origin.
+      - key: PUBLIC_URL
+        value: https://virtual-office-bay.vercel.app
+      - key: OAUTH_REDIRECT_BASE
+        value: https://virtual-office-bay.vercel.app
+      # Anyone holding this can file approvals and read marketplace
+      # credentials, so it is generated rather than written down.
+      - key: INTERNAL_TOKEN
+        generateValue: true
+      # 32 bytes, base64 or hex. Not generated here because Render's
+      # generator does not produce a valid key of that shape — set it in the
+      # dashboard, or let the deploy runbook do it.
+      - key: CREDENTIALS_KEY
+        sync: false
+    # A free instance has no disk, so uploaded product photos live in the
+    # container and die with it — and a marketplace listing that already
+    # points at one is left pointing at nothing. On a paid plan, uncomment
+    # this and set UPLOAD_DIR to the mount path.
+    #
+    # disk:
+    #   name: uploads
+    #   mountPath: /var/data
+    #   sizeGB: 1
+
+databases:
+  - name: virtual-office-db
+    plan: free
+    region: singapore
+    databaseName: virtual_office
+    user: office
