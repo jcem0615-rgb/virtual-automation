@@ -12,7 +12,7 @@ import express from 'express';
 import cors from 'cors';
 import { Server as SocketServer } from 'socket.io';
 import {
-  q, tx, listen, closePool,
+  q, tx, listen, closePool, assertReachable, describeSsl,
   HttpError, assertUuid, businessClause,
 } from './db.js';
 import {
@@ -3418,6 +3418,17 @@ app.use((err, _req, res, _next) => {
   if (status >= 500) console.error('[api]', err);
   res.status(status).json({ ok: false, error: err.message, detail: err.detail });
 });
+
+// --------------------------------------------------------------- the database
+// Before the port opens, and before the LISTEN client starts retrying into
+// the dark: one query, and a readable reason if it fails.
+try {
+  await assertReachable();
+  console.log(`[db] connected — TLS ${describeSsl()}`);
+} catch {
+  console.error('[api] not starting without a database.');
+  process.exit(1);
+}
 
 // ------------------------------------------------- realtime: NOTIFY -> UI
 

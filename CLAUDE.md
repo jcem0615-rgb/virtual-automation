@@ -513,6 +513,22 @@ sign-in look like it worked and then arrive signed out on the next request. And
 from; running it on every boot is safe for the same reason the schema can be re-run over
 an existing volume.
 
+**One connection config, and the pool and every LISTEN client are built from it.**
+TLS to the database is decided once in `db.js` — `DATABASE_SSL` is `off`,
+`no-verify` or `verify`, defaulting to off for a database on this machine and
+`verify` for one over a network, and an `sslmode` already in `DATABASE_URL`
+wins. Two reasons it lives in one place. A realtime path that negotiated
+differently from the queries is a very slow thing to find, so `connection` is
+what both `new Pool` and `new Client` take. And the two URLs an operator
+naturally pastes both fail — no `sslmode` goes out in the clear and
+`sslmode=require` throws `self-signed certificate` — so `explainConnectionError()`
+turns the half-dozen we actually see into the thing to change, and
+`assertReachable()` runs one query before the port opens. Without it a wrong
+`DATABASE_URL` is an app that starts, serves the login page and answers every
+sign-in with a 500, which reads on screen as a bad password. `require` is not a
+`DATABASE_SSL` value on purpose: libpq and node-postgres disagree about what it
+means.
+
 `node scripts/preflight.js` reads the configuration and the database and prints what
 would stop a real seller getting a real message out — an unset `CREDENTIALS_KEY`, the
 development `INTERNAL_TOKEN`, a connect redirect that is not https, an account whose keys

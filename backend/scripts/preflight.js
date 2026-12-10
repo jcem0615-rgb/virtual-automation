@@ -6,7 +6,7 @@
 // getting a real message out, in the order it would stop them.
 //
 //   docker compose exec backend node scripts/preflight.js
-import { q, closePool } from '../db.js';
+import { q, closePool, describeSsl } from '../db.js';
 import { credentialsKeyIsSet, REQUIRED_CREDENTIALS, decryptCredentials,
          missingCredentials } from '../secrets.js';
 import { authorizable } from '../oauth.js';
@@ -44,6 +44,38 @@ if (process.env.COOKIE_SECURE === 'false' || !process.env.COOKIE_SECURE) {
     'Fine over http on your own machine. Over the internet the session '
     + 'cookie travels in the clear — docker-compose.prod.yml turns it on.');
 } else good('the session cookie is Secure');
+
+// ---------------------------------------------------------------- database
+console.log('\nDatabase');
+{
+  const host = (() => {
+    try { return new URL(process.env.DATABASE_URL ?? '').hostname; } catch { return ''; }
+  })();
+  const nearby = !host || ['localhost', '127.0.0.1', '::1'].includes(host) || !host.includes('.');
+  const posture = describeSsl();
+  if (posture.startsWith('off')) {
+    if (nearby) good(`TLS is off, and ${host || 'that socket'} is on this machine`);
+    else stop(`the database is at ${host} and TLS is ${posture}`,
+      'The password and every row cross a network in the clear. '
+      + 'DATABASE_SSL=verify, or no-verify if it signs its own certificate.');
+  } else if (posture.includes('NOT verified')) {
+    warn(`TLS is on but the certificate is not checked (${host})`,
+      'Encrypted, so nobody reads it in passing, but nothing proves the '
+      + 'database on the other end is the right one. Give its root as '
+      + 'DATABASE_CA_CERT and set DATABASE_SSL=verify to close that.');
+  } else good(`TLS ${posture}`);
+
+  // A transaction-mode pooler hands out a different backend per statement,
+  // so LISTEN has nowhere to live and the dashboard never updates itself.
+  if (/pooler|pgbouncer/i.test(host) || /[?&]pgbouncer=true/i.test(process.env.DATABASE_URL ?? '')) {
+    stop(`DATABASE_URL looks like a connection pooler (${host})`,
+      'LISTEN/NOTIFY needs a session that stays put, and a transaction-mode '
+      + 'pooler does not give one — the queue would only update on reload. '
+      + 'Use the direct connection.');
+  }
+  const { rows: [lag] } = await q('SELECT now() AS now');
+  good(`reachable, and its clock reads ${lag.now.toISOString()}`);
+}
 
 // ------------------------------------------------------------- the floors
 console.log('\nFloors and people');

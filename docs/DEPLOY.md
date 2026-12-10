@@ -54,11 +54,45 @@ build; the app honours `PORT`, binds `0.0.0.0`, and has a health check at
 docker build -t virtual-office-api ./backend
 ```
 
+### Reaching a managed Postgres
+
+This is the step that eats an afternoon, so it is worth two minutes now.
+
+Managed Postgres insists on TLS, and most providers sign their certificate
+with their own root rather than one Node already trusts. That makes both of
+the connection strings you would naturally reach for fail, differently:
+
+- paste the URL as the provider's copy button gives it, with no `sslmode`, and
+  the connection goes out in the clear and the server hangs up;
+- add `?sslmode=require`, which every guide tells you to, and node-postgres
+  verifies the chain in full and throws `self-signed certificate`.
+
+So say it in `DATABASE_SSL` instead and leave `sslmode` out of the URL:
+
+| | |
+| --- | --- |
+| `DATABASE_SSL=verify` + `DATABASE_CA_CERT` | Encrypted and the database proved who it is. What to aim for. Download the provider's root certificate and pass it. |
+| `DATABASE_SSL=no-verify` | Encrypted, certificate unchecked. Nobody reads it in passing, but nothing proves the far end is your database. Preflight warns, and that warning is fair. |
+| `DATABASE_SSL=off` | Only for a database on the same machine or the same private network. |
+
+An `sslmode` left in `DATABASE_URL` wins over all of this — that is you
+speaking, and nothing here second-guesses it. `require` is deliberately not a
+`DATABASE_SSL` value: libpq takes it to mean "encrypt, do not check" and
+node-postgres takes it to mean "check in full", and a word that means both is
+worse than no word.
+
+The backend runs one `SELECT` before it opens the port, so a wrong
+`DATABASE_URL` is a log line naming the thing to change rather than an app
+that starts, serves the login page and answers every sign-in with a 500.
+A database that is reachable but has no schema yet says so too.
+
 ### What it needs set
 
 | Variable | What it is |
 | --- | --- |
 | `DATABASE_URL` | Postgres. A **direct** connection, not a transaction-mode pooler — `LISTEN/NOTIFY` needs a session. |
+| `DATABASE_SSL` | `off`, `no-verify` or `verify`. Unset it is `off` for a database on the same machine and `verify` for one over a network. See below. |
+| `DATABASE_CA_CERT` | The database provider's root certificate, as PEM text or as a path. Only with `verify`. |
 | `CREDENTIALS_KEY` | 32 bytes, base64 or hex. Encrypts every marketplace credential a seller connects. |
 | `INTERNAL_TOKEN` | Long and random. Anyone holding it can file approvals and read those credentials. |
 | `PUBLIC_URL` | The **dashboard's** origin. It is written into the photo URLs a marketplace fetches. |
