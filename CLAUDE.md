@@ -59,7 +59,6 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `workflows/workflow_live_monitor.json` | Basket pinning, the room's numbers, comment claims. |
 | `docker-compose.yml` | postgres, ollama, n8n, backend, frontend on one network. |
 | `docker-compose.prod.yml` | Overlay for a deployment that is reachable online. |
-| `render.yaml` | Backend + Postgres on Render. No n8n, no Ollama — see `docs/DEPLOY.md`. |
 
 ## Commands
 
@@ -502,15 +501,17 @@ the realtime path depends on triggers.
 
 ## Before a deployment is used for real
 
-Hosting it in two places is written up in `docs/DEPLOY.md`: the dashboard on Vercel,
-the backend and its Postgres on Render. Two things there are easy to get wrong. The
-backend holds a `LISTEN` connection and a Socket.io server open, so it needs a
-long-lived process and cannot be a serverless function. And the session cookie is
-`SameSite=Lax`, so the dashboard's `/api` rewrite is load-bearing — pointing a browser
-straight at the backend's own domain makes sign-in look like it worked and then arrive
-signed out on the next request. `scripts/migrate.js` applies `schema.sql` on boot
-because a free instance has no shell to run `psql` from; it is safe to run every time
-for the same reason the schema can be re-run over an existing volume.
+Hosting the dashboard and the backend separately is written up in `docs/DEPLOY.md`,
+host-agnostically: anything that runs a container will do, and `backend/Dockerfile` is
+the whole build. Three things there are easy to get wrong. The backend holds a `LISTEN`
+connection and a Socket.io server open, so it needs a long-lived process and cannot be
+a serverless function, and its `DATABASE_URL` must be a direct connection rather than a
+transaction-mode pooler. The session cookie is `SameSite=Lax`, so the dashboard's `/api`
+rewrite is load-bearing — pointing a browser straight at the backend's own domain makes
+sign-in look like it worked and then arrive signed out on the next request. And
+`scripts/migrate.js` applies `schema.sql` for hosts that give you no shell to run `psql`
+from; running it on every boot is safe for the same reason the schema can be re-run over
+an existing volume.
 
 `node scripts/preflight.js` reads the configuration and the database and prints what
 would stop a real seller getting a real message out — an unset `CREDENTIALS_KEY`, the

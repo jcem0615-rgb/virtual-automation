@@ -2,9 +2,9 @@
 // Apply database/schema.sql to whatever DATABASE_URL points at.
 //
 // On a laptop you run the schema by hand with psql, which is what the README
-// says and what the compose file expects. A hosted deployment has no psql and
-// often no shell at all — a free Render instance gives you neither — so the
-// deploy has to be able to do it itself, and this is how.
+// says and what the compose file expects. Plenty of hosts give you neither a
+// psql nor a shell to run one from, so the deploy has to be able to apply the
+// schema itself, and this is how.
 //
 // It is safe to run on every boot: schema.sql is idempotent by design (every
 // CREATE is IF NOT EXISTS, every function is CREATE OR REPLACE, every index
