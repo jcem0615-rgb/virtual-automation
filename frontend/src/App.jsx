@@ -14,6 +14,7 @@ import AccountsPanel from './components/AccountsPanel.jsx';
 import InboxPanel from './components/InboxPanel.jsx';
 import NotesPanel from './components/NotesPanel.jsx';
 import MemoryPanel from './components/MemoryPanel.jsx';
+import SubscriptionCard from './components/SubscriptionCard.jsx';
 import SalesPanel from './components/SalesPanel.jsx';
 import LivePanel from './components/LivePanel.jsx';
 import NewOfficeDialog from './components/NewOfficeDialog.jsx';
@@ -443,6 +444,14 @@ export default function App() {
                   refreshKey={changed}
                   onSignedOut={signedOut}
                   onChanged={() => load(businessId)}
+                />
+              </div>
+              <div className={onTab('floor')}>
+                <SubscriptionCard
+                  businessId={businessId}
+                  isOwner={isOwnerHere}
+                  refreshKey={changed}
+                  onSignedOut={signedOut}
                 />
               </div>
               <div className={onTab('floor')}>

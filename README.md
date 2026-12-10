@@ -173,7 +173,7 @@ gets a 403.
 ## Running this as a platform
 
 A platform operator account lands in the **Control Room**. From there you can open a
-business (which provisions its eleven desks), hand its owner an account, suspend or
+business (and choose which desks it opens with), hand its owner an account, suspend or
 restore it, and watch every floor's activity: who is working, what is waiting, how many
 approvals went through, when each office was last busy.
 
@@ -540,10 +540,32 @@ workflow behind it — which is exactly why writing one needs no approval, unlik
 other thing this app writes. A reviewer can write and correct; only an owner can throw
 away. A paused Secretary desk or a suspended floor answers 423 and files nothing.
 
+## What a floor pays
+
+Every floor has a subscription from the day it opens. **Only its owner sees it** — a
+reviewer on the same floor cannot, and no other floor can even tell it exists. It is on
+the **Floor** tab, under the desks: the monthly price in that floor's currency, the plan,
+when it started, when the next one is due, and a note from whoever runs the deployment.
+
+The owner reads it; they do not set it. The figures are set in the **Control Room**, by
+the person running the deployment, on each floor's card. That is also where you see every
+floor's bill side by side.
+
+**Nothing here switches an office off.** A `past due` status is a label, not a lock.
+Suspending a floor is still a deliberate press of **Suspend** in the Control Room, and it
+stays that way on purpose: a date passing should not cut a seller off in the middle of a
+conversation with a buyer.
+
 ## Adding another business
 
+Opening one, you **pick which desks it starts with**. The chooser shows them under the
+names they will have on that trade — on a food floor, Production reads *Kitchen Agent* —
+and all eleven are ticked to begin with. Leaving one off costs nothing: the desk is
+created and taken straight back off the floor, so you can put it on later from **Desks**
+with its skills and its place intact. It is the desk that left, not a new one.
+
 Two ways. From the Control Room, fill in **Open a new floor** — it creates the business
-and its eleven desks and lets you hand the owner an account straight away. Or from the
+and its desks and lets you hand the owner an account straight away. Or from the
 command line:
 
 ```bash

@@ -43,6 +43,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/DesksPanel.jsx` | Which desks the floor has, and which it could have back. |
 | `frontend/src/components/NotesPanel.jsx` | The book: notes, minutes, handovers, the daily record. |
 | `frontend/src/components/MemoryPanel.jsx` | The server: what the desks have learnt, and the cap. |
+| `frontend/src/components/SubscriptionCard.jsx` | What this floor pays. Owner-only; read-only. |
 | `frontend/public/` | PWA manifest, service worker and icons. |
 | `frontend/src/App.jsx` | Header filter, pending list, state, socket wiring. |
 | `frontend/src/components/VirtualOfficeCanvas.jsx` | Phaser scene (office floor, avatars). |
@@ -314,6 +315,35 @@ the realtime path depends on triggers.
   not allowed to work it is not allowed to learn. Teaching from the dashboard needs a
   session on that floor; **forgetting is an owner's call**, like throwing a note away,
   because it changes what every future draft from that desk is built on.
+- **The brute-force throttle is in Postgres, not in memory.** Ten failures against one
+  `(email, ip)` pair inside fifteen minutes and that pair is locked out. It is a table
+  because a `Map` lost every counter on restart — a fresh ten attempts several times a
+  day on a host that sleeps — and because two instances counted separately. The pair is
+  the key on purpose: on IP alone one shared office connection locks everybody out, on
+  email alone anyone can lock anyone else out. The window runs from the **first** failure,
+  so a steady drip cannot hold the lock open for ever, and a successful sign-in clears
+  the row and sweeps a few expired ones, because nothing else sweeps that table.
+  `checkThrottle`, `noteFailure` and `clearThrottle` are all async now: a missing `await`
+  throttles nothing and looks fine.
+- **A floor opens with the desks it was asked for.** `openFloor` takes `departments`;
+  leave it out and it is all eleven, as before. Name a subset and the rest are
+  provisioned and then taken straight back off through `removed_at` — *removed*, not
+  skipped. That is the point: the row, its skills and its place on the floor all exist,
+  so `POST /api/agents` later gives back the desk that left rather than inventing one.
+  The operator's overview counts and draws only desks with `removed_at IS NULL`, or a
+  floor opened with seven would show eleven dots.
+- **A subscription is billing, and billing is not tenant content.** `subscriptions` is
+  one row per business, created with the floor. Who may see it is the whole design:
+  the **platform operator** sees and sets every floor's, because billing is their job
+  and a plan and a renewal date are not a draft, a recipient or a customer's name — the
+  portal's promise is intact. Inside a floor only an **owner** reads it
+  (`GET /api/subscription`, `requireOwner`); a reviewer gets 403, because what the office
+  pays is not their business. Another floor gets **404** through `assertInScope`, not 403,
+  so the route cannot be used to probe which businesses exist. An owner cannot write it.
+- **Nothing in the app acts on a subscription.** No status, no date and no unpaid bill
+  switches a floor off. Suspension is still `businesses.is_active`, set deliberately by
+  the operator, and it must stay that way: a date passing should not cut a seller off
+  mid-conversation with a buyer. Do not wire `PAST_DUE` to anything.
 - **PAUSED always wins.** No side effect (approve, reject, retry) may move a paused agent;
   go through `settleAgent()`.
 - **A desk taken off the floor is not deleted.** `approvals.agent_id` is NOT NULL ON DELETE
@@ -499,8 +529,6 @@ deployment change; it is faster than finding out from a customer.
   queue. Offline review would need the approvals cached, which is a product decision.
 - No password reset for the user: `scripts/reset-password.js` is the only route, and there
   is no email sending anywhere in the stack.
-- The sign-in throttle lives in one backend process's memory. Run more than one instance
-  and you want a shared limiter, or a rate limit at the proxy.
 - Inventory, HR, Admin, Logistics, Security and Production agents are seeded and
   rendered but have no n8n workflow of their own. Sales, CRM, Payments and Marketing do.
 - The marketing round runs at 09:00 and drafts one promo per floor. It does not know

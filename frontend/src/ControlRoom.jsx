@@ -59,6 +59,167 @@ function DeskGrid({ desks }) {
   );
 }
 
+const SUB_STATUSES = ['TRIAL', 'ACTIVE', 'PAST_DUE', 'CANCELLED'];
+const SUB_TONE = {
+  TRIAL: 'text-sky-300', ACTIVE: 'text-emerald-300',
+  PAST_DUE: 'text-amber-300', CANCELLED: 'text-stone-500',
+};
+
+/**
+ * One floor's bill, set here and read by its owner.
+ *
+ * Nothing in the app acts on these figures. Suspending a floor is the button
+ * below this row, pressed deliberately — a date passing must not cut a
+ * seller off in the middle of a conversation with a buyer.
+ */
+function BillingRow({ business, onSaved }) {
+  const sub = business.subscription;
+  const [open, setOpen] = useState(false);
+  const [form, setForm] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+
+  const start = () => {
+    setForm({
+      plan: sub?.plan ?? 'starter',
+      status: sub?.status ?? 'TRIAL',
+      monthly_price: String(sub?.monthly_price ?? 0),
+      renews_on: sub?.renews_on ? String(sub.renews_on).slice(0, 10) : '',
+      note: sub?.note ?? '',
+    });
+    setError(null);
+    setOpen(true);
+  };
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.platform.setSubscription(business.id, {
+        plan: form.plan.trim() || 'starter',
+        status: form.status,
+        monthly_price: Number(form.monthly_price) || 0,
+        renews_on: form.renews_on || null,
+        note: form.note.trim(),
+      });
+      setOpen(false);
+      await onSaved();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const money = (n) => `${business.currency} ${Number(n ?? 0).toLocaleString('en-PH', {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  })}`;
+
+  return (
+    <div className="mt-3 border-t border-[#211d1a] pt-3">
+      {!open ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-stone-400">
+            {sub ? (
+              <>
+                <span className="text-stone-200">{money(sub.monthly_price)}</span>
+                <span className="text-stone-500"> / month · {sub.plan} · </span>
+                <span className={SUB_TONE[sub.status] ?? 'text-stone-400'}>
+                  {sub.status.replace('_', ' ').toLowerCase()}
+                </span>
+                {sub.renews_on && (
+                  <span className="text-stone-500">
+                    {' '}· due {String(sub.renews_on).slice(0, 10)}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="text-stone-500">no subscription recorded</span>
+            )}
+          </span>
+          <button
+            onClick={start}
+            className="rounded-lg border border-[#3a332c] px-2.5 py-1 text-[11px] text-stone-300 hover:bg-[#1b1613]"
+          >
+            Billing
+          </button>
+        </div>
+      ) : (
+        <div className="grid gap-2">
+          {error && <p className="text-xs text-red-300">{error}</p>}
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="text-[11px] text-stone-500">
+              Plan
+              <input
+                value={form.plan}
+                onChange={(e) => setForm({ ...form, plan: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-2 py-1.5 text-sm text-stone-100 outline-none focus:border-[#c9a227]"
+              />
+            </label>
+            <label className="text-[11px] text-stone-500">
+              Status
+              <select
+                value={form.status}
+                onChange={(e) => setForm({ ...form, status: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-2 py-1.5 text-sm text-stone-100 outline-none focus:border-[#c9a227]"
+              >
+                {SUB_STATUSES.map((x) => (
+                  <option key={x} value={x}>{x.replace('_', ' ').toLowerCase()}</option>
+                ))}
+              </select>
+            </label>
+            <label className="text-[11px] text-stone-500">
+              Monthly price ({business.currency})
+              <input
+                type="number" min="0" step="0.01"
+                value={form.monthly_price}
+                onChange={(e) => setForm({ ...form, monthly_price: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-2 py-1.5 text-sm text-stone-100 outline-none focus:border-[#c9a227]"
+              />
+            </label>
+            <label className="text-[11px] text-stone-500">
+              Next due
+              <input
+                type="date"
+                value={form.renews_on}
+                onChange={(e) => setForm({ ...form, renews_on: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-2 py-1.5 text-sm text-stone-100 outline-none focus:border-[#c9a227]"
+              />
+            </label>
+          </div>
+          <label className="text-[11px] text-stone-500">
+            Note the owner will read
+            <input
+              value={form.note}
+              onChange={(e) => setForm({ ...form, note: e.target.value })}
+              placeholder="Paid monthly by GCash."
+              className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-2 py-1.5 text-sm text-stone-100 outline-none focus:border-[#c9a227]"
+            />
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button
+              disabled={busy}
+              onClick={save}
+              className="rounded-lg bg-[#c9a227] px-3 py-1.5 text-xs font-medium text-[#1a1409] hover:bg-[#dab43a] disabled:opacity-50"
+            >
+              {busy ? 'Saving\u2026' : 'Save'}
+            </button>
+            <button
+              onClick={() => setOpen(false)}
+              className="rounded-lg border border-[#3a332c] px-3 py-1.5 text-xs text-stone-300 hover:bg-[#1b1613]"
+            >
+              Cancel
+            </button>
+            <span className="self-center text-[11px] text-stone-500">
+              The floor’s owner sees this. Nothing here suspends anything.
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
   const [data, setData] = useState(null);
   const [users, setUsers] = useState([]);
@@ -230,6 +391,13 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
                     </div>
                   ))}
                 </dl>
+
+                {/* What this floor pays. Billing, not tenant content — the
+                    promise this portal makes is that it never shows a draft,
+                    a recipient or a customer's name, and a plan and a
+                    renewal date are none of those. The floor's own owner
+                    sees the same figures in their dashboard. */}
+                <BillingRow business={b} onSaved={load} />
 
                 <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#211d1a] pt-3">
                   <span className="font-mono text-[11px] text-stone-500">

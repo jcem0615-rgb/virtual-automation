@@ -1396,6 +1396,79 @@ CREATE TRIGGER agent_memory_touch
   BEFORE UPDATE ON agent_memory
   FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
 
+-- --------------------------------------------------- failed sign-in attempts
+-- The brute-force throttle, moved out of one process's memory.
+--
+-- It used to be a Map. That works on a laptop and fails in the two places
+-- that matter: restart the backend and every counter is forgotten, so an
+-- attacker gets a fresh ten attempts; run a second instance and each one
+-- counts separately. On a host that sleeps and wakes, the first case is not
+-- theoretical — it happens several times a day.
+--
+-- Keyed on email and IP together rather than either alone: on IP alone a
+-- shared connection locks out a whole office, and on email alone anyone can
+-- lock anyone else out by failing ten times against their address.
+CREATE TABLE IF NOT EXISTS login_attempts (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  -- Lower-cased at the call site; the unique index below is what makes a
+  -- counter a counter rather than a pile of rows.
+  email       text NOT NULL,
+  ip          text NOT NULL,
+  count       integer NOT NULL DEFAULT 1,
+  -- When this window opened. The window is from the FIRST failure, not the
+  -- last, so a steady drip cannot hold the lock open for ever.
+  first_at    timestamptz NOT NULL DEFAULT now(),
+  last_at     timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS login_attempts_key_idx
+  ON login_attempts (email, ip);
+-- For the sweep that drops windows nobody is in any more.
+CREATE INDEX IF NOT EXISTS login_attempts_first_idx
+  ON login_attempts (first_at);
+
+-- ------------------------------------------------------ what a floor pays
+-- One subscription per business. This is billing, not operational work: it
+-- says what this floor costs and whether it is paid up, and nothing in the
+-- app reads it to decide anything. Suspending a floor is still
+-- `businesses.is_active`, set by the operator, and it stays that way on
+-- purpose — a missed payment should be somebody's decision, not an
+-- automatic lockout of a seller mid-conversation with a buyer.
+--
+-- Who may see it is the point. The platform operator sees every floor's,
+-- because billing is their job. Inside a floor, only an `owner` sees it: a
+-- reviewer approves drafts and has no business knowing what the office pays.
+-- And no floor ever sees another's, which `businessClause()` already
+-- guarantees for every other table here.
+CREATE TABLE IF NOT EXISTS subscriptions (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  business_id   uuid NOT NULL UNIQUE REFERENCES businesses(id) ON DELETE CASCADE,
+  plan          text NOT NULL DEFAULT 'starter',
+  status        text NOT NULL DEFAULT 'TRIAL'
+                CHECK (status IN ('TRIAL','ACTIVE','PAST_DUE','CANCELLED')),
+  -- Stored in the floor's own currency, which is on `businesses`.
+  monthly_price numeric(12,2) NOT NULL DEFAULT 0 CHECK (monthly_price >= 0),
+  -- The day of the month the bill falls due, so the owner can see it coming.
+  renews_on     date,
+  started_on    date NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Manila')::date,
+  -- What the operator wants the owner to read: "two desks included", "paid
+  -- annually to March". Free text on purpose; this is not an invoice system.
+  note          text,
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS subscriptions_touch ON subscriptions;
+CREATE TRIGGER subscriptions_touch
+  BEFORE UPDATE ON subscriptions
+  FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+
+-- Every floor has one from the moment it opens, so the owner never sees a
+-- blank where the bill should be.
+INSERT INTO subscriptions (business_id)
+SELECT b.id FROM businesses b
+ WHERE NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.business_id = b.id);
+
 CREATE INDEX IF NOT EXISTS payments_business_idx ON payments (business_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS payments_state_idx ON payments (business_id, state);
 CREATE INDEX IF NOT EXISTS payouts_business_idx ON payouts (business_id, created_at DESC);

@@ -156,38 +156,83 @@ export async function resolveSession(token) {
 
 // ---------------------------------------------------------------- login
 
-// Per-process throttle. It is not shared between backend instances, so put a
-// rate limit at the proxy too if you run more than one.
-const attempts = new Map();
+// The brute-force throttle. It lives in Postgres, not in this process.
+//
+// It used to be a Map, and that failed in the two places that matter.
+// Restart the backend and every counter was forgotten, so whoever was
+// guessing got a fresh ten attempts — on a host that sleeps and wakes, that
+// is several times a day, not a theoretical case. And a second instance
+// counted separately, so two of them meant twenty attempts. The database is
+// the one thing every instance already shares and that a restart does not
+// clear, which is the same reason sessions live there.
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 10;
 
-function throttleKey(email, ip) {
-  return `${String(email).toLowerCase()}|${ip ?? 'unknown'}`;
+// Email and IP together. On IP alone one shared office connection locks
+// everybody out; on email alone anybody can lock anybody else out by failing
+// ten times against their address. The pair costs an attacker either a new
+// address or a new network.
+const keyFor = (email, ip) => [String(email ?? '').toLowerCase(), String(ip ?? 'unknown')];
+
+/** Throws 429 while this email-and-IP pair is inside a full window. */
+export async function checkThrottle(email, ip) {
+  const [who, from] = keyFor(email, ip);
+  const { rows } = await q(
+    `SELECT count, first_at FROM login_attempts
+      WHERE email = $1 AND ip = $2 AND first_at > now() - ($3 || ' milliseconds')::interval`,
+    [who, from, WINDOW_MS],
+  );
+  const record = rows[0];
+  if (!record || record.count < MAX_ATTEMPTS) return;
+  const elapsed = Date.now() - new Date(record.first_at).getTime();
+  const retryIn = Math.max(1, Math.ceil((WINDOW_MS - elapsed) / 1000));
+  throw new HttpError(429, `too many sign-in attempts — try again in ${retryIn}s`);
 }
 
-export function checkThrottle(email, ip) {
-  const record = attempts.get(throttleKey(email, ip));
-  if (!record) return;
-  if (Date.now() - record.first > WINDOW_MS) return;
-  if (record.count >= MAX_ATTEMPTS) {
-    const retryIn = Math.ceil((WINDOW_MS - (Date.now() - record.first)) / 1000);
-    throw new HttpError(429, `too many sign-in attempts — try again in ${retryIn}s`);
-  }
+/**
+ * One more failure against this pair.
+ *
+ * The window runs from the FIRST failure, not the last, so a steady drip
+ * cannot hold the lock open for ever: once fifteen minutes are up the row is
+ * reset rather than incremented, which the `first_at` test in the upsert is
+ * doing. Two instances racing here both land on the same row because
+ * `(email, ip)` is unique, so the count is the real total.
+ */
+export async function noteFailure(email, ip) {
+  const [who, from] = keyFor(email, ip);
+  await q(
+    `INSERT INTO login_attempts (email, ip) VALUES ($1, $2)
+     ON CONFLICT (email, ip) DO UPDATE
+       SET count = CASE
+             WHEN login_attempts.first_at > now() - ($3 || ' milliseconds')::interval
+             THEN login_attempts.count + 1
+             ELSE 1
+           END,
+           first_at = CASE
+             WHEN login_attempts.first_at > now() - ($3 || ' milliseconds')::interval
+             THEN login_attempts.first_at
+             ELSE now()
+           END,
+           last_at = now()`,
+    [who, from, WINDOW_MS],
+  );
 }
 
-export function noteFailure(email, ip) {
-  const key = throttleKey(email, ip);
-  const record = attempts.get(key);
-  if (!record || Date.now() - record.first > WINDOW_MS) {
-    attempts.set(key, { first: Date.now(), count: 1 });
-  } else {
-    record.count += 1;
-  }
-}
-
-export function clearThrottle(email, ip) {
-  attempts.delete(throttleKey(email, ip));
+/** A successful sign-in wipes the slate for that pair. */
+export async function clearThrottle(email, ip) {
+  const [who, from] = keyFor(email, ip);
+  await q(`DELETE FROM login_attempts WHERE email = $1 AND ip = $2`, [who, from]);
+  // Nothing else sweeps this table, and a row outside its window is dead
+  // weight, so each successful sign-in takes a few of them with it. Cheap,
+  // bounded, and it needs no scheduler on a host that may not have one.
+  await q(
+    `DELETE FROM login_attempts
+      WHERE id IN (
+        SELECT id FROM login_attempts
+         WHERE first_at < now() - ($1 || ' milliseconds')::interval
+         LIMIT 100)`,
+    [WINDOW_MS],
+  );
 }
 
 export async function findUserByEmail(email) {
@@ -204,14 +249,16 @@ const DECOY_HASH = 'scrypt$16384$8$1$' +
   Buffer.alloc(16).toString('base64') + '$' + Buffer.alloc(64).toString('base64');
 
 export async function authenticate(email, password, { ip } = {}) {
-  checkThrottle(email, ip);
+  // All three of these now talk to the database, so all three are awaited.
+  // A missing await here would throttle nothing at all and look fine.
+  await checkThrottle(email, ip);
   const user = await findUserByEmail(email);
   const ok = await verifyPassword(String(password ?? ''), user?.password_hash ?? DECOY_HASH);
   if (!user || !ok || !user.is_active) {
-    noteFailure(email, ip);
+    await noteFailure(email, ip);
     throw new HttpError(401, 'that email and password do not match an account');
   }
-  clearThrottle(email, ip);
+  await clearThrottle(email, ip);
   await q('UPDATE users SET last_login_at = now() WHERE id = $1', [user.id]);
   return user;
 }

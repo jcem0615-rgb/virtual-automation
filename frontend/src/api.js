@@ -158,8 +158,15 @@ export const api = {
 
   // The lines a new office can be opened for, and opening one.
   businessLines: () => request('/api/business-lines'),
+  // `departments` is which desks the floor opens with. Leave it out and it
+  // gets all eleven, which is what opening a floor always did.
   openOffice: (body) =>
     request('/api/businesses', { method: 'POST', body: JSON.stringify(body) }),
+
+  // What this floor pays. An owner's read: a reviewer gets 403 and another
+  // floor gets 404. Read-only — the operator sets the figures.
+  subscription: (businessId) =>
+    request(`/api/subscription?business_id=${businessId}`),
 
   // The inbox. Marketplace chat and DMs; there is no call anywhere, because
   // none of these platforms has one.
@@ -269,6 +276,10 @@ export const api = {
     users: () => request('/api/platform/users'),
     addUser: (body) =>
       request('/api/platform/users', { method: 'POST', body: JSON.stringify(body) }),
+    setSubscription: (businessId, body) =>
+      request(`/api/platform/subscriptions/${businessId}`, {
+        method: 'PATCH', body: JSON.stringify(body),
+      }),
   },
   kill: (agentId, resume) =>
     request(`/api/agents/${agentId}/kill`, {

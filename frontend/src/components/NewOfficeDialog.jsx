@@ -12,6 +12,11 @@ import { api, Unauthorized } from './../api.js';
 
 export default function NewOfficeDialog({ onClose, onOpened }) {
   const [lines, setLines] = useState([]);
+  const [roster, setRoster] = useState([]);
+  // Which desks the floor opens with. Null until the roster arrives, and
+  // then every desk — a floor with all of them is the sensible default and
+  // what opening one has always done.
+  const [desks, setDesks] = useState(null);
   const [name, setName] = useState('');
   const [line, setLine] = useState('retail');
   const [search, setSearch] = useState('');
@@ -20,7 +25,11 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
 
   useEffect(() => {
     api.businessLines()
-      .then((result) => setLines(result.lines ?? []))
+      .then((result) => {
+        setLines(result.lines ?? []);
+        setRoster(result.roster ?? []);
+        setDesks(new Set(result.roster ?? []));
+      })
       .catch((err) => {
         if (err instanceof Unauthorized) return;
         setError(err.message);
@@ -32,7 +41,14 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await api.openOffice({ name, business_type: line });
+      const result = await api.openOffice({
+        name,
+        business_type: line,
+        // Only sent when it is a real subset: with every desk ticked this
+        // is the same request it always was.
+        ...(desks && desks.size && desks.size < roster.length
+          ? { departments: [...desks] } : {}),
+      });
       onOpened(result.business);
     } catch (err) {
       setError(err.message);
@@ -66,8 +82,8 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
       >
         <h2 className="text-base font-semibold text-slate-100">Open another office</h2>
         <p className="mt-1 text-sm text-slate-400">
-          A whole new floor: ten desks, their skills, and the payment rules —
-          with its own products, shops and buyers kept apart from this one.
+          A whole new floor: the desks you pick, their skills, and the payment
+          rules — with its own products, shops and buyers kept apart from this one.
         </p>
 
         {error && <p className="mt-3 text-sm text-red-300">{error}</p>}
@@ -113,16 +129,64 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
             </div>
           </div>
 
-          {chosen && (
-            <p className="text-[11px] text-slate-500">
-              The desks are the same ten; on a {chosen.label.toLowerCase()} floor they
-              are named for that trade.
-            </p>
+          {/* Which desks it opens with. Shown under the names they will
+              actually have on this trade, because picking "CRM" means
+              little and picking "Front Desk Agent" on a salon floor means
+              something. Nothing is lost by leaving one off: the desk is
+              provisioned and taken straight back off the floor, so it can
+              be put on later with its skills and its place intact. */}
+          {chosen && desks && (
+            <div className="block text-sm">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-slate-400">Which desks does it open with?</span>
+                <span className="font-mono text-[11px] text-slate-500">
+                  {desks.size} of {roster.length}
+                </span>
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {roster.map((department) => {
+                  const on = desks.has(department);
+                  return (
+                    <button
+                      key={department}
+                      type="button"
+                      title={department}
+                      onClick={() => {
+                        const next = new Set(desks);
+                        if (on) next.delete(department); else next.add(department);
+                        setDesks(next);
+                      }}
+                      className={`rounded-full border px-2.5 py-1 text-[11px] ${
+                        on
+                          ? 'border-sky-700 bg-sky-950 text-sky-200'
+                          : 'border-slate-700 text-slate-500 hover:bg-slate-800'
+                      }`}
+                    >
+                      {chosen.titles?.[department] ?? department}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDesks(new Set(roster))}
+                  className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800"
+                >
+                  All of them
+                </button>
+                <span className="text-[11px] text-slate-500">
+                  {desks.size === roster.length
+                    ? 'The full floor. You can take a desk off later.'
+                    : 'The rest stay off the floor — you can put any of them on later.'}
+                </span>
+              </div>
+            </div>
           )}
 
           <div className="flex flex-wrap gap-2 pt-1">
             <button
-              disabled={busy || !name.trim()}
+              disabled={busy || !name.trim() || !desks?.size}
               className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
             >
               {busy ? 'Opening…' : 'Open it'}

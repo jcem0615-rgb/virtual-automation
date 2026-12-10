@@ -375,7 +375,43 @@ function publicUser(user) {
  * and the operator's portal come through here, so every office is laid out
  * and provisioned the same way whoever asked for it.
  */
-async function openFloor(client, { code, name, businessType, timezone, currency, createdBy }) {
+/**
+ * Which desks a new floor should start with, as the request asked for them.
+ *
+ * Returns null for "all of them", which is what an older caller that sends
+ * nothing gets. A named list is checked against the roster, because a typo
+ * here would silently open a floor missing a desk nobody noticed.
+ */
+async function departmentsFrom(body) {
+  const asked = body?.departments;
+  if (asked === undefined || asked === null) return null;
+  if (!Array.isArray(asked) || !asked.length) {
+    throw new HttpError(400, 'pick at least one desk for the floor');
+  }
+  const { rows } = await q('SELECT department FROM agent_roster()');
+  const known = new Set(rows.map((r) => r.department));
+  const chosen = [...new Set(asked.map((d) => String(d)))];
+  const unknown = chosen.filter((d) => !known.has(d));
+  if (unknown.length) {
+    throw new HttpError(400, `not a desk: ${unknown.join(', ')}`);
+  }
+  return chosen;
+}
+
+/**
+ * Open a floor.
+ *
+ * `departments` is which desks it starts with. Leave it out and it gets all
+ * eleven, which is what every floor used to get. Name a subset and the rest
+ * are provisioned and then taken straight back off — not skipped, *removed*,
+ * through the same `removed_at` the Desks panel uses. That is deliberate:
+ * the row, its skills and its place on the floor all exist, so putting a
+ * desk on later is `POST /api/agents` giving back the desk that left rather
+ * than inventing a new one.
+ */
+async function openFloor(client, {
+  code, name, businessType, timezone, currency, createdBy, departments = null,
+}) {
   const { rows } = await client.query(
     `INSERT INTO businesses (code, name, business_type, timezone, currency, created_by)
      VALUES ($1, $2, $3, $4, $5, $6)
@@ -384,6 +420,29 @@ async function openFloor(client, { code, name, businessType, timezone, currency,
   );
   const business = rows[0];
   await client.query('SELECT provision_business_agents($1)', [business.id]);
+
+  // Every floor has a bill from the moment it opens, so its owner never sees
+  // a blank where the subscription should be.
+  await client.query(
+    'INSERT INTO subscriptions (business_id) VALUES ($1) ON CONFLICT DO NOTHING',
+    [business.id],
+  );
+
+  if (departments) {
+    const { rowCount } = await client.query(
+      `UPDATE agents SET removed_at = now()
+        WHERE business_id = $1 AND department <> ALL($2::text[])`,
+      [business.id, departments],
+    );
+    if (rowCount) {
+      await logAction(client, {
+        businessId: business.id,
+        action: 'DESKS_CHOSEN',
+        actor: 'system',
+        detail: { kept: departments, taken_off: rowCount },
+      });
+    }
+  }
 
   // Same desks, named for the trade. The departments do not change, so every
   // rule, workflow and filter that keys off a department still works.
@@ -411,6 +470,7 @@ async function readBusinesses(user) {
 
 // Everything below needs a session.
 app.use('/api/businesses', requireUser);
+app.use('/api/subscription', requireUser);
 app.use('/api/agents', requireUser);
 app.use('/api/departments', requireUser);
 app.use('/api/approvals', requireUser);
@@ -429,6 +489,42 @@ app.use('/api/state', requireUser);
  * The platform operator still sees it in the portal, because watching every
  * floor is that account's job; it still cannot read a word of its work.
  */
+/**
+ * What this floor pays. An **owner's** read and nobody else's.
+ *
+ * A reviewer approves drafts; what the office is billed is not their
+ * business, and hiding it in the UI would not be the enforcement — this
+ * route is. Another floor cannot reach it at all, because the id is checked
+ * against the caller's own memberships before anything is selected.
+ *
+ * Read-only on purpose: the operator sets the figures, the owner sees them.
+ */
+app.get('/api/subscription', wrap(async (req, res) => {
+  const businessId = assertUuid(req.query.business_id, 'business_id');
+  assertInScope(req.user, businessId);
+  await requireOwner(req.user, businessId);
+
+  const { rows } = await q(
+    `SELECT s.plan, s.status, s.monthly_price, s.renews_on, s.started_on, s.note,
+            b.currency, b.name AS business_name
+       FROM subscriptions s
+       JOIN businesses b ON b.id = s.business_id
+      WHERE s.business_id = $1`,
+    [businessId],
+  );
+  const row = rows[0];
+  if (!row) {
+    // A floor opened before this table existed. Say so plainly rather than
+    // showing a zero that looks like a figure somebody set.
+    res.json({ ok: true, subscription: null });
+    return;
+  }
+  res.json({
+    ok: true,
+    subscription: { ...row, monthly_price: Number(row.monthly_price) },
+  });
+}));
+
 app.post('/api/businesses', wrap(async (req, res) => {
   // Being an owner somewhere is what earns this. A reviewer cannot open a
   // floor, and neither can the operator — holding no membership, it would be
@@ -448,6 +544,8 @@ app.post('/api/businesses', wrap(async (req, res) => {
   const currency = String(req.body?.currency ?? 'PHP').toUpperCase();
   if (!/^[A-Z]{3}$/.test(currency)) throw new HttpError(400, 'currency must be a 3-letter code');
 
+  const departments = await departmentsFrom(req.body);
+
   // The code is derived rather than asked for; a clash just takes the next one.
   let business = null;
   let lastError = null;
@@ -456,7 +554,8 @@ app.post('/api/businesses', wrap(async (req, res) => {
     try {
       business = await tx(async (client) => {
         const opened = await openFloor(client, {
-          code, name, businessType, timezone, currency, createdBy: req.user.id,
+          code, name, businessType, timezone, currency,
+          createdBy: req.user.id, departments,
         });
         await client.query(
           `INSERT INTO user_businesses (user_id, business_id, role)
@@ -495,7 +594,19 @@ app.post('/api/businesses', wrap(async (req, res) => {
 
 /** The lines of business a floor can be opened for, for the picker. */
 app.get('/api/business-lines', requireUser, wrap(async (_req, res) => {
-  res.json({ lines: BUSINESS_LINES.map(({ key, label, blurb }) => ({ key, label, blurb })) });
+  // The roster comes back too, in floor order, with what each desk is called
+  // on each trade. That is what lets the dialog ask which desks a new floor
+  // should open with and show them under the names they will actually have —
+  // picking "CRM" means little; picking "Front Desk Agent" on a salon floor
+  // means something.
+  const { rows } = await q('SELECT department FROM agent_roster() ORDER BY desk_y, desk_x');
+  const roster = rows.map((r) => r.department);
+  res.json({
+    roster,
+    lines: BUSINESS_LINES.map(({ key, label, blurb }) => ({
+      key, label, blurb, titles: titlesFor(key),
+    })),
+  });
 }));
 
 app.get('/api/businesses', wrap(async (req, res) => {
@@ -1324,6 +1435,7 @@ app.delete('/api/accounts/:id', wrap(async (req, res) => {
 // the dispatch workflow pushes the change once a human has said yes.
 
 const PLATFORMS = ['facebook', 'instagram', 'tiktok', 'shopee', 'lazada', 'x'];
+const SUBSCRIPTION_STATUSES = ['TRIAL', 'ACTIVE', 'PAST_DUE', 'CANCELLED'];
 
 const POST_COLUMNS = `
   p.id, p.business_id, p.agent_id, p.title, p.body, p.media_url,
@@ -2379,7 +2491,8 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
   const { rows: businesses } = await q(
     `SELECT b.id, b.code, b.name, b.business_type, b.timezone, b.currency,
             b.is_active, b.created_at,
-            (SELECT count(*) FROM agents a WHERE a.business_id = b.id) AS agent_count,
+            (SELECT count(*) FROM agents a
+              WHERE a.business_id = b.id AND a.removed_at IS NULL) AS agent_count,
             (SELECT count(*) FROM user_businesses ub WHERE ub.business_id = b.id) AS member_count
        FROM businesses b
       ORDER BY b.created_at`,
@@ -2387,8 +2500,12 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
 
   // The desk grid: department and status only, which is configuration rather
   // than anyone's customer data.
+  // Desks that are ON the floor. A floor opened with seven of the eleven,
+  // or one that has had a desk taken off, should read as seven here —
+  // otherwise the operator's grid shows desks that are not there.
   const { rows: desks } = await q(
     `SELECT business_id, department, status, desk_x, desk_y FROM agents
+      WHERE removed_at IS NULL
       ORDER BY business_id, desk_y, desk_x`,
   );
 
@@ -2409,9 +2526,18 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
        FROM action_logs GROUP BY business_id`,
   );
 
+  // What each floor pays. This is billing, not tenant content: the rule the
+  // portal keeps is that the operator never reads a draft, a recipient or a
+  // customer's name, and a plan and a renewal date are none of those.
+  const { rows: subs } = await q(
+    `SELECT business_id, plan, status, monthly_price, renews_on, started_on, note
+       FROM subscriptions`,
+  );
+
   const byId = (rows) => Object.fromEntries(rows.map((r) => [r.business_id, r]));
   const countsById = byId(counts);
   const activityById = byId(activity);
+  const subsById = byId(subs);
 
   res.json({
     businessTypes: BUSINESS_TYPES,
@@ -2427,8 +2553,84 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
       last_draft_at: countsById[b.id]?.last_draft_at ?? null,
       last_action_at: activityById[b.id]?.last_action_at ?? null,
       actions_24h: Number(activityById[b.id]?.actions_24h ?? 0),
+      subscription: subsById[b.id]
+        ? { ...subsById[b.id], monthly_price: Number(subsById[b.id].monthly_price) }
+        : null,
     })),
   });
+}));
+
+/**
+ * Set what a floor pays. The operator's call and nobody else's — a business
+ * owner reads their own subscription but does not get to rewrite it.
+ *
+ * Nothing in the app reads this to decide anything. Shutting a floor off is
+ * still `businesses.is_active`, set deliberately, because a missed payment
+ * locking a seller out mid-conversation with a buyer should be a decision
+ * somebody makes, not a side effect of a date passing.
+ */
+app.patch('/api/platform/subscriptions/:businessId', wrap(async (req, res) => {
+  const businessId = assertUuid(req.params.businessId, 'business_id');
+  const fields = {};
+  if (req.body?.plan !== undefined) {
+    const plan = String(req.body.plan).trim();
+    if (!plan || plan.length > 40) throw new HttpError(400, 'plan must be 1-40 characters');
+    fields.plan = plan;
+  }
+  if (req.body?.status !== undefined) {
+    if (!SUBSCRIPTION_STATUSES.includes(req.body.status)) {
+      throw new HttpError(400, `status must be one of: ${SUBSCRIPTION_STATUSES.join(', ')}`);
+    }
+    fields.status = req.body.status;
+  }
+  if (req.body?.monthly_price !== undefined) {
+    const price = Number(req.body.monthly_price);
+    if (!Number.isFinite(price) || price < 0) throw new HttpError(400, 'monthly_price must be 0 or more');
+    fields.monthly_price = price;
+  }
+  if (req.body?.renews_on !== undefined) {
+    const on = req.body.renews_on;
+    if (on !== null && !/^\d{4}-\d{2}-\d{2}$/.test(String(on))) {
+      throw new HttpError(400, 'renews_on must be YYYY-MM-DD or null');
+    }
+    fields.renews_on = on || null;
+  }
+  if (req.body?.note !== undefined) {
+    fields.note = String(req.body.note).slice(0, 500) || null;
+  }
+  if (!Object.keys(fields).length) throw new HttpError(400, 'nothing to change');
+
+  const keys = Object.keys(fields);
+  const sets = keys.map((k, i) => `${k} = $${i + 2}`).join(', ');
+  const row = await tx(async (client) => {
+    const { rows } = await client.query(
+      `INSERT INTO subscriptions (business_id) VALUES ($1)
+       ON CONFLICT (business_id) DO NOTHING
+       RETURNING business_id`,
+      [businessId],
+    );
+    if (!rows[0]) {
+      const { rows: exists } = await client.query(
+        'SELECT 1 FROM businesses WHERE id = $1', [businessId]);
+      if (!exists[0]) throw new HttpError(404, 'no such business');
+    }
+    const { rows: updated } = await client.query(
+      `UPDATE subscriptions SET ${sets} WHERE business_id = $1
+       RETURNING business_id, plan, status, monthly_price, renews_on, started_on, note`,
+      [businessId, ...keys.map((k) => fields[k])],
+    );
+    // The floor's own log, so its owner can see their bill was changed and
+    // by whom, rather than finding a new figure one morning.
+    await logAction(client, {
+      businessId,
+      action: 'SUBSCRIPTION_UPDATED',
+      actor: req.user.email,
+      actorUserId: req.user.id,
+      detail: { changed: keys },
+    });
+    return updated[0];
+  });
+  res.json({ ok: true, subscription: { ...row, monthly_price: Number(row.monthly_price) } });
 }));
 
 /** Open a new floor: the business plus its nine desks, laid out as usual. */
@@ -2446,8 +2648,11 @@ app.post('/api/platform/businesses', wrap(async (req, res) => {
   if (!BUSINESS_TYPES.includes(businessType)) throw new HttpError(400, 'unknown business type');
   if (!/^[A-Z]{3}$/.test(currency)) throw new HttpError(400, 'currency must be a 3-letter code');
 
+  const departments = await departmentsFrom(req.body);
+
   const business = await tx((client) => openFloor(client, {
-    code, name, businessType, timezone, currency, createdBy: req.user.id,
+    code, name, businessType, timezone, currency,
+    createdBy: req.user.id, departments,
   })).catch((err) => {
     if (err.code === '23505') throw new HttpError(409, `a business already uses the code ${code}`);
     throw err;
