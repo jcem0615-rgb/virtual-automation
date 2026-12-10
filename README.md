@@ -214,7 +214,23 @@ Every desk comes with its department's skills switched on — the Marketing agen
 performance reporting; Sales has lead qualification, quoting, follow-ups, booking and
 upsells; CRM has DM replies, review responses, history recall, escalation triage and
 satisfaction follow-ups; the Secretary keeps the book; and so on through Inventory, HR,
-Admin, Logistics, Security and Production.
+Admin, Logistics and Production.
+
+**Security** has the longest list, because a small business selling online meets a lot
+of people acting in bad faith: threat filtering, intrusion watch, a brute-force and
+password watch, file and link safety, impersonation and machine-written content,
+marketplace scam patterns (the fake proof of payment, the swapped item on return, the
+COD address that never takes delivery), and what of yours is reachable without signing
+in.
+
+Read that list for what it is. A skill tells the desk what to *look at and write to you
+about* — it files a draft in the queue like every other desk. **It is not a control.**
+Nothing in the catalogue scans a file, blocks a login or stops an attack. What actually
+defends the app is in the code: passwords hashed with scrypt, a throttle on sign-in,
+every query scoped to your business, owner-only routes checked server-side,
+parameterised SQL, marketplace keys encrypted with AES-256-GCM, and a separate token on
+the endpoints n8n uses. The Security desk is a pair of eyes that reports; the locks are
+elsewhere.
 
 Click an agent to see the list. An **owner** can switch any of them off, and that
 changes what the model is asked to do: `/api/internal/agents/checkout` hands n8n the

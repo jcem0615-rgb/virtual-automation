@@ -378,6 +378,15 @@ the realtime path depends on triggers.
   all on for a new floor, checkout hands the enabled list to n8n so the prompt is built
   from it, and only an owner may toggle one. Adding a skill means a row in the catalogue,
   not a code change.
+- **A skill is what a desk is asked to think about, never a control.** The Security desk
+  has eleven of them — threat filtering, intrusion watch, brute-force watch, file and
+  link safety, impersonation, marketplace scams, what is exposed — and every one ends
+  the same way every other desk's work does: a draft in the queue for a person to read.
+  None of them scans a file, blocks a login or stops an attack. What actually defends
+  this app is in the code: scrypt in `auth.js`, the sign-in throttle, `businessClause()`,
+  `requireOwner()`, parameterised SQL, AES-256-GCM in `secrets.js`, and the internal
+  token on `/api/internal/*`. Do not let a catalogue row stand in for one of those, and
+  do not write a skill summary that implies it does.
 - Platforms are `facebook | instagram | tiktok | shopee | lazada | x`, CHECK-constrained
   on `social_post_targets` and `platform_accounts`. Add one there and to `PLATFORMS` in
   `server.js` together, plus a branch in the sync workflows.
@@ -398,7 +407,7 @@ the realtime path depends on triggers.
 - **Any trade can open a floor, and its desks know that trade.** `BUSINESS_LINES` carries
   29 of them and `general` for the rest; each renames the desks for the work. What a desk
   *knows* comes from `skill_catalogue.business_types`: null means every business needs it
-  (54 of them), a list means only those trades get it (24 more). `provision_business_agents()`
+  (61 of them), a list means only those trades get it (24 more). `provision_business_agents()`
   and `POST /api/agents` both apply that filter, so a desk put back on the floor is the
   desk that left rather than a generic one, and a salon is never offered a builder's job.
   Adding a trade skill is a row, not a code change. Every key in `BUSINESS_LINES` must

@@ -389,6 +389,25 @@ INSERT INTO skill_catalogue (department, skill_key, name, summary, sort) VALUES
   ('Security','incident_triage','Incident triage','Sorts an alert into noise, watch, or wake someone up.',2),
   ('Security','phishing_detection','Phishing detection','Reads suspicious messages and says whether to trust them.',3),
   ('Security','backup_verification','Backup verification','Confirms backups actually ran and can actually be restored.',4),
+  -- The rest of the Security desk's brief: the threats a small business
+  -- online actually meets. Every one of these is the desk reading something
+  -- and telling a person what it thinks — it files a draft like any other
+  -- desk. None of it is enforcement: the thing that actually stops a bad
+  -- password is scrypt and the sign-in throttle, not a row in this table.
+  ('Security','threat_filter','Threat filtering',
+   'Reads what came in — a message, a login, an order, a file — and sorts it into ignore, watch, or act on now.',5),
+  ('Security','intrusion_watch','Intrusion watch',
+   'Reads the activity log for what does not fit: a sign-in at 3am, a desk doing something it never does, a shop connected by nobody.',6),
+  ('Security','password_hygiene','Password and brute-force watch',
+   'Spots repeated failed sign-ins against one account, and names the accounts still on a password somebody could guess.',7),
+  ('Security','malware_watch','File and link safety',
+   'Checks an uploaded file or a link a buyer sent against what it should be, and says plainly when it is not worth opening.',8),
+  ('Security','impersonation_watch','Impersonation and AI content',
+   'Flags a message written to sound like the owner, a buyer account that is one of many, or a reply that reads as machine-written.',9),
+  ('Security','scam_patterns','Marketplace scam patterns',
+   'Knows the ones that actually happen here: the fake proof of payment, the swapped item on return, the COD address that never takes delivery.',10),
+  ('Security','data_exposure','What is exposed',
+   'Says which credentials, uploads and links are reachable without signing in, and which of those should not be.',11),
   -- Production
   ('Production','job_scheduling','Job order scheduling','Sequences work orders against crew, materials and deadlines.',1),
   ('Production','qa_checklists','Quality checklists','Builds and checks the sign-off list for each job type.',2),
