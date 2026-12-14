@@ -57,6 +57,8 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `workflows/workflow_marketplace_chat.json` | Buyer chat in → CRM draft → sent or filed → reply out. |
 | `workflows/workflow_order_sync.json` | Orders, payouts, and the collector's unpaid round. |
 | `workflows/workflow_live_monitor.json` | Basket pinning, the room's numbers, comment claims. |
+| `api/[...path].js` | The backend as one serverless function. Imports the same `server.js`. |
+| `vercel.json`, root `package.json` | The single-origin deployment: dashboard built, function beside it. |
 | `docker-compose.yml` | postgres, ollama, n8n, backend, frontend on one network. |
 | `docker-compose.prod.yml` | Overlay for a deployment that is reachable online. |
 
@@ -394,6 +396,32 @@ the realtime path depends on triggers.
   an order was bought in, so the workflow uses what is actually knowable — this shop is
   streaming and the order was placed after it started — and two rooms open on one shop is
   not guessed at.
+- **Where it runs decides what it is, and `SERVERLESS` is the switch.** On a
+  host that keeps a process alive, `server.js` is a server: it opens a port,
+  holds the `LISTEN` connection and pushes every change down a socket. On a
+  serverless host there is no process to hold any of that between requests, so
+  the same file exports the Express app and opens nothing — the boot check, the
+  LISTEN client, the session sweep, the port and the signal handlers are all
+  behind `if (!SERVERLESS)`, and `api/[...path].js` imports what is left. It is
+  the same code, not a copy, and there is still exactly one write path: the
+  socket only ever carried the news, and the database was always the source of
+  truth. What is lost is the push, and it is a real loss — see the next rule.
+  Two things follow from having no boot check there: the error handler runs
+  `explainConnectionError()` on any 500, or an unreachable database would reach
+  a seller as a failed sign-in; and nothing sweeps `sessions`, because an
+  hourly timer inside an instance that is frozen between requests fires
+  somewhere between never and at random.
+- **With no socket the dashboard asks, and it asks for as little as it can.**
+  `VITE_REALTIME=off` stops the socket being opened at all, rather than retried
+  for ever against a port that will not answer, and the header reads `polling`
+  instead of showing a green dot it has not earned. The poll also runs by
+  itself whenever a socket that *is* configured is not connected, so a
+  container host restarting degrades for a minute instead of going quiet. Each
+  tick is one request for the floor's own state. The panels are the expensive
+  part — each fetches its own collection — so `changed` is only bumped when the
+  newest `action_logs` id has moved, which is sound precisely because every
+  state transition writes one. Without that a quiet office would refetch a
+  dozen collections every few seconds for nothing.
 - **Parameterised SQL only.** Validate ids with `assertUuid()`.
 - **Every state transition writes `action_logs`,** naming the person (`actor` is the
   user's email, `actor_user_id` the row) or `n8n` for an automated one.
@@ -501,17 +529,31 @@ the realtime path depends on triggers.
 
 ## Before a deployment is used for real
 
-Hosting the dashboard and the backend separately is written up in `docs/DEPLOY.md`,
-host-agnostically: anything that runs a container will do, and `backend/Dockerfile` is
-the whole build. Three things there are easy to get wrong. The backend holds a `LISTEN`
-connection and a Socket.io server open, so it needs a long-lived process and cannot be
-a serverless function, and its `DATABASE_URL` must be a direct connection rather than a
-transaction-mode pooler. The session cookie is `SameSite=Lax`, so the dashboard's `/api`
-rewrite is load-bearing — pointing a browser straight at the backend's own domain makes
-sign-in look like it worked and then arrive signed out on the next request. And
-`scripts/migrate.js` applies `schema.sql` for hosts that give you no shell to run `psql`
-from; running it on every boot is safe for the same reason the schema can be re-run over
-an existing volume.
+`docs/DEPLOY.md` writes up both shapes, host-agnostically.
+
+**A container, which is the app as designed.** `backend/Dockerfile` is the whole
+build and anything that runs a container will do. The backend holds a `LISTEN`
+connection and a Socket.io server open, so it needs a process that stays alive,
+and its `DATABASE_URL` must be a direct or session-mode connection rather than a
+transaction-mode pooler, which hands out a different backend per statement and
+leaves `LISTEN` nowhere to live. Hosting the dashboard separately makes the
+`/api` rewrite load-bearing, because the session cookie is `SameSite=Lax`:
+pointing a browser straight at the backend's own domain makes sign-in look like
+it worked and then arrive signed out on the next request.
+
+**One Vercel project, which trades the push for costing nothing.** The dashboard
+is the build output and the backend is the function in `api/`, on the same
+origin — so the cookie question disappears rather than being got right. The
+queue updates a few seconds late instead of instantly, and that is the whole of
+the difference; see the `SERVERLESS` rules above. Two things genuinely do not
+work there and must not be sold as if they do: `/uploads` is not served, because
+only `/api/*` reaches the function and the filesystem does not survive the
+request anyway, so product photos need Vercel Blob or a container; and nothing
+schedules anything, so the daily record and any cron belong elsewhere.
+
+`scripts/migrate.js` applies `schema.sql` for hosts that give you no shell to run
+`psql` from; running it on every boot is safe for the same reason the schema can
+be re-run over an existing volume.
 
 **One connection config, and the pool and every LISTEN client are built from it.**
 TLS to the database is decided once in `db.js` — `DATABASE_SSL` is `off`,

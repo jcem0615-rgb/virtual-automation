@@ -1,0 +1,19 @@
+{
+  "name": "virtual-office",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Root manifest for the single-origin deployment: the dashboard is the build output, the backend is the function in api/.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm --prefix frontend ci && npm --prefix frontend run build"
+  },
+  "dependencies": {
+    "cors": "2.8.5",
+    "express": "4.21.2",
+    "pg": "8.13.1",
+    "socket.io": "4.8.1"
+  }
+}

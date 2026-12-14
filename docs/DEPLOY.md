@@ -54,6 +54,41 @@ build; the app honours `PORT`, binds `0.0.0.0`, and has a health check at
 docker build -t virtual-office-api ./backend
 ```
 
+## One Vercel project, free, no container
+
+The cheapest shape, and the one that needs no second account: the dashboard is
+the static build and the backend is a serverless function beside it, both on one
+origin.
+
+```
+vercel.json          buildCommand → frontend/dist, function → api/[...path].js
+api/[...path].js     imports backend/server.js, which exports the app
+package.json (root)  express, pg, cors, socket.io for the function
+```
+
+Set the project's **root directory to the repository root** — not `frontend` —
+and give it the variables in the table below, plus:
+
+| Variable | Value |
+| --- | --- |
+| `VITE_REALTIME` | `off` — stops the dashboard opening a socket that cannot be answered |
+| `VITE_POLL_MS` | `5000` is the default; lower costs more invocations |
+| `UPLOAD_DIR` | `/tmp/uploads`, because nothing else is writable |
+
+`PUBLIC_URL` and `OAUTH_REDIRECT_BASE` are both the dashboard's own URL, which
+here is also the API's — that is the point of the single origin.
+
+**What you give up, stated plainly.** A function cannot hold a Postgres `LISTEN`
+connection or a Socket.io server between requests, so there is no push: the
+dashboard polls, and a draft appears within a few seconds rather than the
+instant it commits. `/uploads` is not served at all, since only `/api/*` reaches
+the function and the filesystem does not outlive the request — product photos
+need Vercel Blob or a container. And nothing is scheduled, so the daily record
+needs a cron somewhere else.
+
+Moving to a container later changes no code: drop `VITE_REALTIME`, and the
+socket connects and the polling turns itself off.
+
 ### Reaching a managed Postgres
 
 This is the step that eats an afternoon, so it is worth two minutes now.

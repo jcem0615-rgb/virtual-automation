@@ -13,6 +13,7 @@ import cors from 'cors';
 import { Server as SocketServer } from 'socket.io';
 import {
   q, tx, listen, closePool, assertReachable, describeSsl,
+  explainConnectionError,
   HttpError, assertUuid, businessClause,
 } from './db.js';
 import {
@@ -38,6 +39,19 @@ import {
 } from './auth.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
+
+// Where this is running decides what it is. On a host that keeps a process
+// alive it is a server: it opens a port, holds a LISTEN connection and pushes
+// every change down a socket, which is the app as designed. On a serverless
+// host there is no process to hold any of that between requests, so the same
+// file is only the Express app — it is exported, nothing is opened, and the
+// dashboard asks for changes instead of being told about them.
+//
+// That is a real loss and it is worth naming: the queue updates a few seconds
+// late instead of the instant the row commits. Everything else is identical,
+// because the database was always the source of truth — the socket only ever
+// carried the news. Nothing here is a second code path for writes.
+export const SERVERLESS = process.env.SERVERLESS === 'true' || Boolean(process.env.VERCEL);
 const INTERNAL_TOKEN = process.env.INTERNAL_TOKEN ?? 'dev-internal-token';
 const N8N_RETRY_WEBHOOK_URL = process.env.N8N_RETRY_WEBHOOK_URL ?? '';
 const N8N_DISPATCH_WEBHOOK_URL = process.env.N8N_DISPATCH_WEBHOOK_URL ?? '';
@@ -3416,25 +3430,32 @@ registerMemory(app, moduleContext);
 app.use((err, _req, res, _next) => {
   const status = err instanceof HttpError ? err.status : 500;
   if (status >= 500) console.error('[api]', err);
-  res.status(status).json({ ok: false, error: err.message, detail: err.detail });
+  // With no long-lived process there is no boot check, so an unreachable
+  // database first shows itself here — as a 500 on somebody's sign-in, which
+  // reads on screen as a wrong password. Say what to change instead.
+  const detail = err.detail
+    ?? (status >= 500 ? explainConnectionError(err) ?? undefined : undefined);
+  res.status(status).json({ ok: false, error: err.message, detail });
 });
 
 // --------------------------------------------------------------- the database
 // Before the port opens, and before the LISTEN client starts retrying into
 // the dark: one query, and a readable reason if it fails.
-try {
-  await assertReachable();
-  console.log(`[db] connected — TLS ${describeSsl()}`);
-} catch {
-  console.error('[api] not starting without a database.');
-  process.exit(1);
+if (!SERVERLESS) {
+  try {
+    await assertReachable();
+    console.log(`[db] connected — TLS ${describeSsl()}`);
+  } catch {
+    console.error('[api] not starting without a database.');
+    process.exit(1);
+  }
 }
 
 // ------------------------------------------------- realtime: NOTIFY -> UI
 
 let listenerReady = false;
 
-const stopListening = listen('office_events', async (event) => {
+const stopListening = SERVERLESS ? null : listen('office_events', async (event) => {
   try {
     if (event.entity === 'agent') {
       const agent = event.op === 'DELETE' ? null : await readAgent(event.id);
@@ -3476,23 +3497,32 @@ const stopListening = listen('office_events', async (event) => {
 });
 
 // Lapsed sessions are rejected on sight; this just stops the table growing.
-const sessionSweep = setInterval(() => {
+// A serverless instance is frozen between requests, so an hourly timer there
+// would fire somewhere between never and at random — the sweep belongs to a
+// process that actually stays running.
+const sessionSweep = SERVERLESS ? null : setInterval(() => {
   purgeExpiredSessions().catch((err) => console.error('[auth] sweep failed:', err.message));
 }, 60 * 60 * 1000);
-sessionSweep.unref();
+sessionSweep?.unref();
 
-server.listen(PORT, process.env.BIND_HOST ?? '0.0.0.0', () => {
-  console.log(`[api] virtual office backend on :${PORT}`);
-});
+if (!SERVERLESS) {
+  server.listen(PORT, process.env.BIND_HOST ?? '0.0.0.0', () => {
+    console.log(`[api] virtual office backend on :${PORT}`);
+  });
 
-async function shutdown(signal) {
-  console.log(`[api] ${signal} — shutting down`);
-  clearInterval(sessionSweep);
-  io.close();
-  server.close();
-  await stopListening();
-  await closePool();
-  process.exit(0);
+  const shutdown = async (signal) => {
+    console.log(`[api] ${signal} — shutting down`);
+    clearInterval(sessionSweep);
+    io.close();
+    server.close();
+    await stopListening();
+    await closePool();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+
+// What a serverless host imports. On a long-lived host nothing reads this,
+// because the port is already open by the time the module finishes.
+export default app;

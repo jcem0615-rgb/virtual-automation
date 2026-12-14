@@ -1,6 +1,13 @@
 // Dashboard shell: business filter, the floor, the pending queue and the log.
-// All state changes arrive over the socket — which is fed by Postgres NOTIFY —
-// so a change made by n8n or psql lands here the same as one made by a click.
+// State changes arrive over the socket — fed by Postgres NOTIFY — so a change
+// made by n8n or psql lands here the same as one made by a click.
+//
+// Where there is no socket to arrive on, the dashboard asks instead. That is
+// the case on a serverless host, which has no process to hold a LISTEN
+// connection open between requests, and it is also the case for the minute a
+// container host spends restarting. Both end up in the same place: `connection`
+// is not 'live', so the poll below runs. It is a fallback, not a second way of
+// knowing things — it refetches exactly what the socket would have delivered.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import { api, Unauthorized } from './api.js';
@@ -19,6 +26,15 @@ import SalesPanel from './components/SalesPanel.jsx';
 import LivePanel from './components/LivePanel.jsx';
 import NewOfficeDialog from './components/NewOfficeDialog.jsx';
 import DesksPanel from './components/DesksPanel.jsx';
+
+// Realtime off is for a host that cannot keep a process alive. The socket is
+// then never opened at all, rather than retried for ever against a port that
+// will not answer, and the dashboard says 'polling' instead of lying with a
+// green dot.
+const REALTIME = (import.meta.env.VITE_REALTIME ?? 'on') !== 'off';
+// Long enough that an idle office is nearly free, short enough that a draft
+// does not sit unseen. Every tick is one request for the floor's own state.
+const POLL_MS = Math.max(2000, Number(import.meta.env.VITE_POLL_MS ?? 5000));
 
 // The phone's tab bar. Six, because that is what the app actually does, and
 // the queue comes first because approving is what the app is for.
@@ -54,7 +70,7 @@ export default function App() {
   const [agents, setAgents] = useState([]);
   const [approvals, setApprovals] = useState([]);
   const [logs, setLogs] = useState([]);
-  const [connection, setConnection] = useState('connecting');
+  const [connection, setConnection] = useState(REALTIME ? 'connecting' : 'polling');
   const [selectedAgentId, setSelectedAgentId] = useState(null);
   const [error, setError] = useState(null);
   const [opening, setOpening] = useState(false);
@@ -93,9 +109,11 @@ export default function App() {
       setApprovals(state.approvals);
       setLogs(state.logs);
       setError(null);
+      return state;
     } catch (err) {
-      if (err instanceof Unauthorized) return signedOut();
-      setError(err.message);
+      if (err instanceof Unauthorized) signedOut();
+      else setError(err.message);
+      return null;
     }
   }, [signedOut]);
 
@@ -115,7 +133,7 @@ export default function App() {
 
   // One socket per signed-in session; the room changes with the filter.
   useEffect(() => {
-    if (!onFloor) return undefined;
+    if (!onFloor || !REALTIME) return undefined;
     const socket = io(import.meta.env.VITE_API_BASE ?? '/', {
       transports: ['websocket', 'polling'],
     });
@@ -167,6 +185,31 @@ export default function App() {
   useEffect(() => {
     if (onFloor) socketRef.current?.emit('subscribe', { businessId });
   }, [onFloor, businessId]);
+
+  // Asking, for when nothing is telling us.
+  //
+  // One request a tick, for the same floor state the first load fetches. The
+  // panels are a different matter: each one fetches its own collection, so
+  // bumping `changed` every tick would turn a quiet office into a dozen
+  // requests every few seconds. Every state transition writes an action log,
+  // so the newest log id is the cheap answer to "did anything happen" — and
+  // the panels are only told to look again when it moves.
+  const lastLogRef = useRef(undefined);
+  useEffect(() => {
+    if (!onFloor || connection === 'live') return undefined;
+    let stopped = false;
+    const tick = async () => {
+      const state = await load(businessRef.current);
+      if (stopped || !state) return;
+      const newest = state.logs?.[0]?.id ?? null;
+      if (lastLogRef.current !== undefined && newest !== lastLogRef.current) {
+        setChanged((n) => n + 1);
+      }
+      lastLogRef.current = newest;
+    };
+    const timer = setInterval(tick, POLL_MS);
+    return () => { stopped = true; clearInterval(timer); };
+  }, [onFloor, connection, load]);
 
   const pendingByAgent = useMemo(() => {
     const map = new Map();
