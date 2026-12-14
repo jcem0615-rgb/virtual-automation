@@ -374,6 +374,24 @@ INSERT INTO skill_catalogue (department, skill_key, name, summary, sort) VALUES
   ('HR','onboarding','Onboarding checklists','Builds the first-week plan: requirements, accounts, training, buddy.',3),
   ('HR','shift_planning','Shift planning','Builds a roster that covers the work without burning overtime.',4),
   ('HR','policy_answers','Policy questions','Answers leave, benefits and conduct questions from the handbook.',5),
+  -- Supervising the desks themselves. HR is the floor's own line manager: it
+  -- reads how the other desks are doing and writes it up for a person. It
+  -- cannot pause a desk or switch a skill off — those are an owner's, through
+  -- the dashboard — so every one of these ends as a draft in the queue.
+  ('HR','desk_performance','Desk performance review',
+   'Reads how each desk is doing out of what actually happened: how many of its drafts were approved, how many turned down, and how many are still sitting unread.',6),
+  ('HR','rejection_patterns','Repeat correction watch',
+   'Spots the desk being told the same thing twice — the same correction learnt again, the same reason written in a rejection — and says what rule the business is actually working by.',7),
+  ('HR','stuck_desks','Stuck and idle desks',
+   'Finds the desk left WORKING on a job nobody is coming back for, and the one holding a draft nobody has read for days, and names them with how long it has been.',8),
+  ('HR','workload_balance','Workload balance',
+   'Says which desk is carrying the floor and which has had nothing to do all week, so the quiet one is a decision rather than an accident.',9),
+  ('HR','memory_quality','What a desk has learnt',
+   'Reads what each desk has been taught and flags the careless line and the one that was true in March — a desk writes every future draft on top of these.',10),
+  ('HR','auto_reply_watch','Answering without a person',
+   'Reports how many replies went out on each channel without anybody reading them first, how many the screen held back, and which word did the holding.',11),
+  ('HR','skill_coverage','Skill coverage',
+   'Says which skills a desk has switched off, and whether that explains the work it is not doing.',12),
   -- Admin
   ('Admin','invoicing','Invoice drafting','Turns a completed job into an invoice with the right terms.',1),
   ('Admin','expense_coding','Expense categorisation','Codes receipts to accounts and flags the ones that look wrong.',2),
@@ -522,10 +540,10 @@ INSERT INTO skill_catalogue (department, skill_key, name, summary, business_type
   -- People, where the roster is the business.
   ('HR','shift_rostering','Shift and duty rostering',
    'Builds a roster that covers every post and every shift, and finds the replacement when one drops.',
-   ARRAY['security_services','cleaning','food','fitness','manufacturing','clinic','salon'],10),
+   ARRAY['security_services','cleaning','food','fitness','manufacturing','clinic','salon'],13),
   ('HR','certification_watch','Certification and licence watch',
    'Tracks which staff certificate expires when, so nobody works a post they are no longer cleared for.',
-   ARRAY['security_services','construction','electrical','clinic','pharmacy','food','travel'],11),
+   ARRAY['security_services','construction','electrical','clinic','pharmacy','food','travel'],14),
 
   -- Records that are somebody else's business, not yours.
   ('Security','records_privacy','Patient and client confidentiality',

@@ -454,6 +454,20 @@ the realtime path depends on triggers.
   all on for a new floor, checkout hands the enabled list to n8n so the prompt is built
   from it, and only an owner may toggle one. Adding a skill means a row in the catalogue,
   not a code change.
+- **HR supervises the desks, and supervising is still only drafting.** Seven of
+  HR's skills are about the floor's own agents rather than its people: how many
+  of a desk's drafts were approved or turned down, the desk being told the same
+  thing twice, the one left `WORKING` on a job nobody is coming back for, the
+  quiet desk, what a desk has been taught that is careless or out of date, the
+  replies that went out unread, and the skills somebody switched off. Every one
+  of them reads rows the app already keeps — `approvals`, `agents`,
+  `action_logs`, `agent_memory`, `agent_skills`, `reply_rules` — and ends where
+  every other desk's work ends: a draft in the queue. **HR cannot pause a desk,
+  switch a skill off or forget a memory.** Pausing is an owner's, through
+  `requireOwner`; so is toggling a skill and forgetting a memory. If HR's
+  supervision ever grew a hand, it would be the catalogue standing in for a
+  control, which is exactly what the next rule forbids. The staff skills stay
+  because a business still has people.
 - **A skill is what a desk is asked to think about, never a control.** The Security desk
   has eleven of them — threat filtering, intrusion watch, brute-force watch, file and
   link safety, impersonation, marketplace scams, what is exposed — and every one ends
@@ -483,7 +497,7 @@ the realtime path depends on triggers.
 - **Any trade can open a floor, and its desks know that trade.** `BUSINESS_LINES` carries
   29 of them and `general` for the rest; each renames the desks for the work. What a desk
   *knows* comes from `skill_catalogue.business_types`: null means every business needs it
-  (61 of them), a list means only those trades get it (24 more). `provision_business_agents()`
+  (68 of them), a list means only those trades get it (24 more). `provision_business_agents()`
   and `POST /api/agents` both apply that filter, so a desk put back on the floor is the
   desk that left rather than a generic one, and a salon is never offered a builder's job.
   Adding a trade skill is a row, not a code change. Every key in `BUSINESS_LINES` must
