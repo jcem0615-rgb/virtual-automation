@@ -28,8 +28,10 @@ browser only sends it to the origin that set it. Behind the rewrite the
 browser thinks the API is on the dashboard's own origin and everything works.
 Point the browser straight at the backend's domain instead and sign-in appears
 to succeed and then every page load is signed out again. Whatever you host the
-backend on, `frontend/vercel.json` has to rewrite `/api`, `/uploads` and
-`/socket.io` to it.
+backend on, the dashboard's host has to rewrite `/api`, `/uploads` and
+`/socket.io` to it. On Vercel that is a `rewrites` block in the root
+`vercel.json`, added alongside the SPA fallback rather than in place of it.
+Deploying everything as one Vercel project avoids the question entirely.
 
 ## What this gets you, and what it does not
 
@@ -167,8 +169,17 @@ down. It makes the database match the file.
 
 ## Pointing the dashboard at it
 
-Replace `https://backend.invalid` in `frontend/vercel.json` with your backend's
-URL, in all three rewrites, and redeploy the dashboard.
+Only needed when the dashboard is hosted apart from the backend. There is no
+committed config for this any more: there used to be a second `vercel.json`
+under `frontend/` carrying placeholder rewrites, and having two of them — with
+Vercel's Root Directory setting silently deciding which one applied — cost an
+afternoon of a deployment that looked healthy and answered every `/api` call
+with `502 DNS_HOSTNAME_NOT_FOUND`. One config, at the root.
+
+So for a split deployment, set the rewrite on the host itself: send `/api/*`,
+`/uploads/*` and `/socket.io/*` to the backend's origin. On Vercel that is a
+`rewrites` block you add to the root `vercel.json`, alongside the SPA fallback
+rather than in place of it.
 
 Two things to know about hosting the dashboard separately. Rewrites generally
 do **not** carry the WebSocket upgrade, so Socket.io falls back to long-polling

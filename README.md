@@ -92,24 +92,29 @@ servers of their own. Serverless functions are request-scoped, so none of that f
 API, Postgres, n8n and Ollama need a real host — `docker-compose.prod.yml` is built for
 exactly that and already keeps everything but the dashboard off the public network.
 
-So the split is: Vercel serves the static dashboard, and `frontend/vercel.json` rewrites
-`/api`, `/uploads` and `/socket.io` to your API host. That keeps both on **one origin** as
+So the split is: Vercel serves the static dashboard, and a `rewrites` block in the root
+`vercel.json` sends `/api`, `/uploads` and `/socket.io` to your API host. That keeps both
+on **one origin** as
 far as the browser is concerned, which matters twice — the session cookie is
 `SameSite=Lax` and would not be sent cross-site, and `OAUTH_REDIRECT_BASE` has to be the
 dashboard's own origin or every marketplace callback arrives signed out.
 
 **1. Import the repo.** On vercel.com: *Add New → Project*, import
-`jcem0615-rgb/virtual-automation`, and set **Root Directory** to `frontend`. Leave the
-build settings alone — `frontend/vercel.json` already sets the framework, the build command
-and the output directory. Deploy.
+`jcem0615-rgb/virtual-automation`, and leave **Root Directory** at the repository
+root — **do not set it to `frontend`**. The root `vercel.json` builds the dashboard
+*and* deploys the backend as the function in `api/`, on one origin. Pointing the root
+at `frontend` builds the dashboard alone, and `/api/*` then reaches nothing: that one
+setting is the whole difference between a working deployment and a login form that
+cannot sign anybody in.
 
-At this point the dashboard is up and the sign-in form will say it cannot reach the API,
-because the rewrites still point at `backend.invalid` (a reserved name that can never
-resolve, so it fails immediately instead of hanging or reaching a stranger's server).
+Framework Preset *Other*; leave the build, output and install commands blank, because
+`vercel.json` already sets them.
 
-**2. Point it at your API.** In `frontend/vercel.json`, replace the three
-`https://backend.invalid` with your API's origin, commit, and push — Vercel redeploys on
-push once the repo is connected.
+**2. Give it a database and its variables.** `DATABASE_URL` wants a direct or
+session-mode Postgres connection — on Supabase that is the **Session pooler**, because
+the direct host is IPv6-only on the free plan and Vercel is IPv4. Then `DATABASE_SSL`,
+`CREDENTIALS_KEY`, `INTERNAL_TOKEN`, `PUBLIC_URL`, `OAUTH_REDIRECT_BASE`, and
+`VITE_REALTIME=off`. `docs/DEPLOY.md` has the full table and what each one does.
 
 **3. Tell the backend where it lives.** On the API host:
 
