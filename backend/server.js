@@ -616,8 +616,19 @@ app.get('/api/business-lines', requireUser, wrap(async (_req, res) => {
   // means something.
   const { rows } = await q('SELECT department FROM agent_roster() ORDER BY desk_y, desk_x');
   const roster = rows.map((r) => r.department);
+  // The whole catalogue, trades and all, rather than the set for one line of
+  // work. It is under a hundred rows, and sending it once means the dialog can
+  // show what a desk would know the instant the trade changes, instead of
+  // fetching again on every click of a radio button. `business_types` is what
+  // the dialog filters on — the same rule `provision_business_agents()` applies
+  // when the floor is actually opened, so what is on screen is what is coming.
+  const { rows: skills } = await q(
+    `SELECT department, skill_key, name, summary, business_types
+       FROM skill_catalogue
+      ORDER BY department, sort, skill_key`);
   res.json({
     roster,
+    skills,
     lines: BUSINESS_LINES.map(({ key, label, blurb }) => ({
       key, label, blurb, titles: titlesFor(key),
     })),

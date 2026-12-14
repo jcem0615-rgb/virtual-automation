@@ -17,6 +17,11 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
   // then every desk — a floor with all of them is the sensible default and
   // what opening one has always done.
   const [desks, setDesks] = useState(null);
+  // Every skill in the catalogue, filtered down to the chosen trade below.
+  const [skills, setSkills] = useState([]);
+  // Which desk has its skills open. One at a time: eleven desks with their
+  // skills all expanded is a wall of text nobody reads before clicking Open.
+  const [showing, setShowing] = useState(null);
   const [name, setName] = useState('');
   const [line, setLine] = useState('retail');
   const [search, setSearch] = useState('');
@@ -28,6 +33,7 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
       .then((result) => {
         setLines(result.lines ?? []);
         setRoster(result.roster ?? []);
+        setSkills(result.skills ?? []);
         setDesks(new Set(result.roster ?? []));
       })
       .catch((err) => {
@@ -57,6 +63,14 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
   };
 
   const chosen = lines.find((l) => l.key === line);
+  // A skill with no trades belongs to every floor; one with trades belongs
+  // only to the line of work it names. This is the same rule
+  // `provision_business_agents()` applies, so the list on screen is the list
+  // the desk will actually be provisioned with — not an approximation of it.
+  const skillsFor = (department) => skills.filter(
+    (s) => s.department === department
+      && (!s.business_types || s.business_types.includes(line)),
+  );
 
   // Twenty-nine trades is more than anyone reads top to bottom, so they can
   // be narrowed by typing. "Something else" is always offered: it is the
@@ -146,27 +160,85 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
               <div className="mt-1.5 flex flex-wrap gap-1.5">
                 {roster.map((department) => {
                   const on = desks.has(department);
+                  const mine = skillsFor(department);
+                  const open = showing === department;
+                  // Two buttons in one pill rather than one nested in the
+                  // other, which is not valid markup: the name toggles the
+                  // desk, the count opens what it would know.
                   return (
-                    <button
+                    <span
                       key={department}
-                      type="button"
-                      title={department}
-                      onClick={() => {
-                        const next = new Set(desks);
-                        if (on) next.delete(department); else next.add(department);
-                        setDesks(next);
-                      }}
-                      className={`rounded-full border px-2.5 py-1 text-[11px] ${
+                      className={`inline-flex items-stretch overflow-hidden rounded-full border ${
                         on
                           ? 'border-sky-700 bg-sky-950 text-sky-200'
-                          : 'border-slate-700 text-slate-500 hover:bg-slate-800'
+                          : 'border-slate-700 text-slate-500'
                       }`}
                     >
-                      {chosen.titles?.[department] ?? department}
-                    </button>
+                      <button
+                        type="button"
+                        title={`${department} — click to ${on ? 'leave off' : 'open with'} this desk`}
+                        onClick={() => {
+                          const next = new Set(desks);
+                          if (on) next.delete(department); else next.add(department);
+                          setDesks(next);
+                        }}
+                        className="px-2.5 py-1 text-[11px] hover:bg-slate-800/60"
+                      >
+                        {chosen.titles?.[department] ?? department}
+                      </button>
+                      <button
+                        type="button"
+                        aria-expanded={open}
+                        title={`What the ${chosen.titles?.[department] ?? department} is asked to think about`}
+                        onClick={() => setShowing(open ? null : department)}
+                        className={`border-l px-1.5 font-mono text-[10px] hover:bg-slate-800/60 ${
+                          on ? 'border-sky-800' : 'border-slate-700'
+                        } ${open ? 'bg-slate-800 text-slate-200' : ''}`}
+                      >
+                        {mine.length}
+                      </button>
+                    </span>
                   );
                 })}
               </div>
+
+              {/* What the desk you are hovering over would actually know, for
+                  this trade. Shown before the floor is opened rather than
+                  after, because picking a desk you cannot see the brief of is
+                  picking blind. */}
+              {showing && (
+                <div className="mt-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2.5">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="text-[12px] font-medium text-slate-200">
+                      {chosen.titles?.[showing] ?? showing}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {skillsFor(showing).length} skill{skillsFor(showing).length === 1 ? '' : 's'}
+                      {desks.has(showing) ? '' : ' · desk is off'}
+                    </span>
+                  </div>
+                  <ul className="mt-1.5 space-y-1.5">
+                    {skillsFor(showing).map((skill) => (
+                      <li key={skill.skill_key}>
+                        <div className="flex flex-wrap items-baseline gap-1.5">
+                          <span className="text-[12px] text-slate-300">{skill.name}</span>
+                          {skill.business_types && (
+                            <span className="rounded border border-amber-900 px-1 text-[9px] uppercase tracking-wide text-amber-500">
+                              {chosen.label}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] leading-snug text-slate-500">{skill.summary}</p>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 border-t border-slate-800 pt-1.5 text-[11px] text-slate-500">
+                    A skill is what the desk is asked to think about, never a
+                    control. Every one of these ends the same way: a draft in
+                    your queue, waiting for you to read it.
+                  </p>
+                </div>
+              )}
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
