@@ -30,6 +30,7 @@ import { registerCommerce } from './commerce.js';
 import { registerUploads } from './uploads.js';
 import { registerNotes } from './notes.js';
 import { registerMemory, readMemory, rememberRejection } from './memory.js';
+import { registerSetup } from './setup.js';
 import { registerLive } from './live.js';
 import {
   COOKIE_NAME, readCookie, resolveSession, requireUser, scopeFor,
@@ -3424,6 +3425,7 @@ registerLive(app, moduleContext);
 registerUploads(app, moduleContext);
 registerNotes(app, moduleContext);
 registerMemory(app, moduleContext);
+registerSetup(app, moduleContext);
 
 // -------------------------------------------------------------- errors
 

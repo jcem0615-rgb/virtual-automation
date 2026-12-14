@@ -177,6 +177,37 @@ sleeps when idle, the first sign-in after a quiet night is slow; the dashboard
 says it cannot reach the API rather than hanging, so it looks worse than it is.
 Load the page again.
 
+## Standing it up where there is no shell
+
+A serverless deployment has nowhere to run `npm run migrate` or
+`scripts/create-user.js` from, so it would come up healthy and unusable: an
+empty database behind a login form nobody has an account for. One call fixes
+that, and can only ever be made once.
+
+```bash
+curl -X POST https://<your-deployment>/api/internal/setup \
+  -H 'content-type: application/json' \
+  -H "x-internal-token: $INTERNAL_TOKEN" \
+  -d '{"email":"you@example.com","name":"You","role":"owner","seed":true}'
+```
+
+It applies `schema.sql` if the schema is not there, applies `seed.sql` when you
+ask for `seed: true` (the two demo businesses, eleven desks each), creates the
+account and returns a generated password **once**. Store it: nothing will say
+it again, and a forgotten one is `scripts/reset-password.js` against the
+database.
+
+`"platform_owner": true` instead of a role makes the operator account — a
+member of no floor, which is the point of it.
+
+**It refuses once the deployment has an account**, with a 409. That is a fact
+about the database rather than a switch you have to remember to turn off, so
+there is nothing to disable afterwards and a token that leaks later cannot use
+it. It also refuses while `INTERNAL_TOKEN` is unset or still
+`dev-internal-token`, since a guard everybody knows the value of is not one.
+
+On anything with a shell, ignore all of this and use the scripts.
+
 ## Making yourself an account
 
 There is no sign-up page, by design. Accounts are made from the command line:

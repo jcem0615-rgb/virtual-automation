@@ -30,6 +30,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/business-lines.js` | The trades a floor can be opened for. |
 | `backend/notes.js` | The Secretary's book. Internal only — nothing here is sent. |
 | `backend/memory.js` | The office server: what each desk remembers between runs. |
+| `backend/setup.js` | Standing up a deployment that has no shell. Once, and never again. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -422,6 +423,24 @@ the realtime path depends on triggers.
   newest `action_logs` id has moved, which is sound precisely because every
   state transition writes one. Without that a quiet office would refetch a
   dozen collections every few seconds for nothing.
+- **The setup route is locked by state, not by a flag.** A serverless host
+  gives you no shell, so there is no way to run `npm run migrate` and
+  `create-user.js` — and without those a deployment is healthy and permanently
+  unusable: an empty database behind a login form nobody has an account for.
+  `POST /api/internal/setup` is that, once. Three guards, and the third is the
+  one that matters: it is under `/api/internal/*` so it needs the token; it
+  refuses while `INTERNAL_TOKEN` is unset or the development default, because
+  a guard whose value everyone knows is not a guard; and **it refuses the
+  moment the deployment has a single account**. That is deliberately a fact
+  about the database rather than a flag somebody has to remember to turn off,
+  so the route is not disabled after use, it is impossible after use — a token
+  that leaks next year cannot mint an account, because by then one exists. It
+  has no branch that touches a user, a business or any row that already
+  exists, so it can never be a way *in* to a running deployment. The password
+  is generated, never taken from the request (one that arrived in a body is
+  already in a shell history and a proxy log) and returned once; a forgotten
+  one is `scripts/reset-password.js`, as it always was. It does not replace
+  `create-user.js` — on anything with a shell, use the script.
 - **Parameterised SQL only.** Validate ids with `assertUuid()`.
 - **Every state transition writes `action_logs`,** naming the person (`actor` is the
   user's email, `actor_user_id` the row) or `n8n` for an automated one.
