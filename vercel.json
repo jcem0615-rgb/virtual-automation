@@ -5,8 +5,8 @@
   "outputDirectory": "frontend/dist",
   "installCommand": "npm install",
   "functions": {
-    "api/[...path].js": {
-      "maxDuration": 60,
+    "api/**": {
+      "maxDuration": 30,
       "includeFiles": "database/**"
     }
   },
