@@ -61,6 +61,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `api/[...path].js` | The backend as one serverless function. Imports the same `server.js`. |
 | `vercel.json`, root `package.json` | The single-origin deployment: dashboard built, function beside it. |
 | `docker-compose.yml` | postgres, ollama, n8n, backend, frontend on one network. |
+| `docker-compose.agents.yml` | Only n8n + Ollama + a tunnel, for a dashboard hosted elsewhere. |
 | `docker-compose.prod.yml` | Overlay for a deployment that is reachable online. |
 
 ## Commands
@@ -573,6 +574,18 @@ leaves `LISTEN` nowhere to live. Hosting the dashboard separately makes the
 `/api` rewrite load-bearing, because the session cookie is `SameSite=Lax`:
 pointing a browser straight at the backend's own domain makes sign-in look like
 it worked and then arrive signed out on the next request.
+
+**The desks can live somewhere else from the dashboard.** n8n needs a process
+that stays alive and Ollama needs gigabytes of RAM holding a model, so neither
+can be serverless — but they do not have to be on the same host as the
+dashboard either. `docker-compose.agents.yml` runs those two and nothing else,
+against a deployed backend, which is what makes a free web tier workable:
+`docs/AGENTS.md`. The asymmetry is the thing to understand. n8n reaching the
+backend is ordinary outbound https and needs no setup; the backend reaching
+n8n cannot work at all until n8n has a public address, because a deployed
+backend cannot see a port on somebody's laptop. A tunnel closes that loop,
+and the `N8N_*_WEBHOOK_URL` variables have to follow it whenever it changes.
+Unset, nothing is faked: an approval with nowhere to go is recorded as such.
 
 **One Vercel project, which trades the push for costing nothing.** The dashboard
 is the build output and the backend is the function in `api/`, on the same

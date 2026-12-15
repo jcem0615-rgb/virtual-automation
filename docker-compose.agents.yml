@@ -1,0 +1,114 @@
+# The desks' brains, on your own computer, for a dashboard hosted elsewhere.
+#
+# The full docker-compose.yml runs everything: Postgres, the backend, the
+# dashboard, n8n and Ollama. That is the right shape when the whole office
+# lives on one machine. It is the wrong shape when the dashboard and its
+# database are already deployed, because it would stand up a second, empty
+# Postgres and a second backend, and the agents would quietly work against
+# those instead of the real ones.
+#
+# So this file runs only the two things a serverless host cannot: n8n, which
+# needs a process that stays alive, and Ollama, which needs several gigabytes
+# of RAM holding a model. Everything else stays where it is deployed.
+#
+#   docker compose -f docker-compose.agents.yml up -d
+#   docker compose -f docker-compose.agents.yml exec ollama ollama pull llama3.1
+#
+# Two directions of traffic, and they are not symmetrical:
+#
+#   n8n  ->  the deployed backend   works already, it is a public https URL
+#   backend -> n8n                  does NOT work until n8n has a public URL
+#
+# The second is the whole difficulty. A backend on Vercel cannot reach a port
+# on your laptop, so approving a draft would call a webhook that is not there.
+# `tunnel` below fixes that: Cloudflare gives the local n8n a public https
+# address, free and with no account. Read the URL out of the tunnel's log and
+# set the backend's N8N_*_WEBHOOK_URL variables to it — see docs/AGENTS.md.
+#
+# While your computer is off, the desks simply do nothing. The dashboard
+# carries on: a person can still write, approve, reject and read. That is the
+# honest trade for not paying for a server.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    ports:
+      # Local only. Nothing outside this machine should reach the model.
+      - "127.0.0.1:11434:11434"
+
+  n8n:
+    image: n8nio/n8n:latest
+    restart: unless-stopped
+    environment:
+      N8N_SECURE_COOKIE: "false"
+      N8N_RUNNERS_ENABLED: "true"
+      GENERIC_TIMEZONE: ${TZ:-Asia/Manila}
+      TZ: ${TZ:-Asia/Manila}
+
+      # Where the office actually is. This is the deployed dashboard's origin,
+      # which is also its API — one origin, which is the point of that shape.
+      BACKEND_URL: ${BACKEND_URL:?set BACKEND_URL to your deployed dashboard, e.g. https://your-app.vercel.app}
+      # Must match INTERNAL_TOKEN on the deployed backend exactly, or every
+      # call a desk makes comes back 401 and nothing is ever filed.
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?set INTERNAL_TOKEN to the same value the deployment uses}
+
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.1}
+
+      # What n8n believes its own address is. Without this its webhook URLs
+      # are printed as localhost, which is useless to a backend on the far
+      # side of the internet. Set it to the tunnel's https URL.
+      WEBHOOK_URL: ${N8N_PUBLIC_URL:-http://localhost:5678}
+      N8N_EDITOR_BASE_URL: ${N8N_PUBLIC_URL:-http://localhost:5678}
+
+      # The Messenger workflow verifies Meta's signature in a Code node.
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto
+
+      # Everything below is optional and empty until you connect a platform.
+      META_VERIFY_TOKEN: ${META_VERIFY_TOKEN:-}
+      META_APP_SECRET: ${META_APP_SECRET:-}
+      META_PAGE_ACCESS_TOKEN: ${META_PAGE_ACCESS_TOKEN:-}
+      META_BUSINESS_CODE: ${META_BUSINESS_CODE:-BIZ_ELEC}
+      META_PAGE_ID: ${META_PAGE_ID:-}
+      SHOPEE_PARTNER_ID: ${SHOPEE_PARTNER_ID:-}
+      SHOPEE_PARTNER_KEY: ${SHOPEE_PARTNER_KEY:-}
+      SHOPEE_SHOP_ID: ${SHOPEE_SHOP_ID:-}
+      SHOPEE_ACCESS_TOKEN: ${SHOPEE_ACCESS_TOKEN:-}
+      SHOPEE_HOST: ${SHOPEE_HOST:-https://partner.shopeemobile.com}
+      TIKTOK_ACCESS_TOKEN: ${TIKTOK_ACCESS_TOKEN:-}
+      TIKTOK_PRIVACY_LEVEL: ${TIKTOK_PRIVACY_LEVEL:-PUBLIC_TO_EVERYONE}
+      LIVE_CHECKOUT_BASE: ${LIVE_CHECKOUT_BASE:-}
+      LIVE_REPLY_WEBHOOK_URL: ${LIVE_REPLY_WEBHOOK_URL:-}
+    volumes:
+      - n8ndata:/home/node/.n8n
+      # Read-only on purpose: n8n owns its copy once imported, and editing a
+      # workflow in the UI must not write back over what is in git.
+      #   docker compose -f docker-compose.agents.yml exec n8n \
+      #     n8n import:workflow --separate --input=/workflows
+      - ./workflows:/workflows:ro
+    ports:
+      - "127.0.0.1:5678:5678"
+    depends_on:
+      - ollama
+
+  # A public https address for the local n8n, so the deployed backend can
+  # call its webhooks. No account and no card: `--url` opens what Cloudflare
+  # calls a quick tunnel and prints a trycloudflare.com address to its log.
+  #
+  # That address changes every time this container restarts, and the backend's
+  # webhook variables have to be updated to match. That is the one real
+  # nuisance of this arrangement; a named Cloudflare tunnel fixes it
+  # permanently and needs a free account. docs/AGENTS.md covers both.
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://n8n:5678
+    depends_on:
+      - n8n
+
+volumes:
+  ollama:
+  n8ndata:
