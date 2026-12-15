@@ -31,6 +31,7 @@ import { registerUploads } from './uploads.js';
 import { registerNotes } from './notes.js';
 import { registerMemory, readMemory, rememberRejection } from './memory.js';
 import { registerSetup } from './setup.js';
+import { runDesk, modelConfigured, describeModel } from './desks.js';
 import { registerLive } from './live.js';
 import {
   COOKIE_NAME, readCookie, resolveSession, requireUser, scopeFor,
@@ -608,6 +609,61 @@ app.post('/api/businesses', wrap(async (req, res) => {
 }));
 
 /** The lines of business a floor can be opened for, for the picker. */
+/**
+ * Ask a desk to draft something, now, from the dashboard.
+ *
+ * This is what makes the office work without n8n. The automation that calls
+ * a desk on a schedule or off a webhook still belongs in n8n — this is the
+ * other half: a person pointing at a desk and saying "write me this". It
+ * goes through the same claim, the same model call and the same gate, so
+ * what lands in the queue is indistinguishable from what a workflow files.
+ *
+ * Owner or reviewer: drafting costs money and a model call, but it reaches
+ * nobody, so it is not restricted to an owner the way pausing is.
+ */
+app.post('/api/agents/:id/ask', requireUser, wrap(async (req, res) => {
+  const agentId = assertUuid(req.params.id, 'agent_id');
+  const brief = String(req.body?.brief ?? '').trim();
+  if (!brief) throw new HttpError(400, 'brief is required: tell the desk what you want');
+  if (brief.length > 4000) throw new HttpError(400, 'brief is too long');
+
+  const { rows } = await q(
+    `SELECT a.id, a.business_id, a.department, b.name AS business_name
+       FROM agents a JOIN businesses b ON b.id = a.business_id
+      WHERE a.id = $1 AND a.removed_at IS NULL`, [agentId]);
+  const desk = rows[0];
+  if (!desk) throw new HttpError(404, 'not found');
+  assertInScope(req.user, desk.business_id);
+
+  const title = String(req.body?.title ?? '').trim()
+    || `${desk.department}: ${brief.slice(0, 48)}${brief.length > 48 ? '…' : ''}`;
+
+  const result = await runDesk(deskContext({ name: desk.business_name }), {
+    department: desk.department,
+    businessId: desk.business_id,
+    build: () => ({
+      task: title.slice(0, 500),
+      user: brief,
+      payload: {
+        type: 'desk_note',
+        title,
+        channel: null,
+        recipient: null,
+        source: { asked_by: req.user.email, brief },
+      },
+    }),
+  });
+
+  await q(
+    `INSERT INTO action_logs (business_id, agent_id, approval_id, action, actor, actor_user_id, detail)
+     VALUES ($1,$2,$3,'DESK_ASKED',$4,$5,$6::jsonb)`,
+    [desk.business_id, desk.id, result.approval.id, req.user.email, req.user.id,
+     JSON.stringify({ brief: brief.slice(0, 200) })],
+  );
+
+  res.status(201).json({ ok: true, approval: result.approval });
+}));
+
 app.get('/api/business-lines', requireUser, wrap(async (_req, res) => {
   // The roster comes back too, in floor order, with what each desk is called
   // on each trade. That is what lets the dialog ask which desks a new floor
@@ -2752,16 +2808,16 @@ app.use('/api/internal', (req, _res, next) => {
 });
 
 /** Claim a desk for a run. 423 if the agent is paused, which aborts the run. */
-app.post('/api/internal/agents/checkout', wrap(async (req, res) => {
-  const { business_code: businessCode, department } = req.body ?? {};
-  const businessId = req.body?.business_id;
-  const message = req.body?.task ? String(req.body.task).slice(0, 500) : 'Working';
-  if (!department) throw new HttpError(400, 'department is required');
-  if (!businessId && !businessCode) {
-    throw new HttpError(400, 'business_id or business_code is required');
-  }
-  if (businessId) assertUuid(businessId, 'business_id');
-
+/**
+ * Take a desk for a job. The only way an agent moves to WORKING, whoever is
+ * asking: n8n through /api/internal/agents/checkout, or the backend's own
+ * runner in desks.js. A paused desk and a suspended floor refuse here, once,
+ * rather than in two places that could drift apart.
+ *
+ * Comes back with the desk's enabled skills and its memory, because a prompt
+ * built without them is a stranger doing the job.
+ */
+async function claimDesk({ department, businessId = null, businessCode = null, message, actor = 'n8n' }) {
   const result = await tx(async (client) => {
     const { rows } = await client.query(
       `SELECT ag.id, ag.business_id, ag.status, b.is_active
@@ -2788,12 +2844,33 @@ app.post('/api/internal/agents/checkout', wrap(async (req, res) => {
       businessId: target.business_id,
       agentId: target.id,
       action: 'AGENT_CHECKOUT',
-      actor: 'n8n',
+      actor,
       detail: { department, task: message },
     });
     return { agent: updated[0] };
   });
 
+  if (result.agent) {
+    const [skills, memory] = await Promise.all([
+      readEnabledSkills(result.agent.id),
+      readMemory(q, result.agent.id),
+    ]);
+    return { ...result, skills, memory };
+  }
+  return result;
+}
+
+app.post('/api/internal/agents/checkout', wrap(async (req, res) => {
+  const { business_code: businessCode, department } = req.body ?? {};
+  const businessId = req.body?.business_id;
+  const message = req.body?.task ? String(req.body.task).slice(0, 500) : 'Working';
+  if (!department) throw new HttpError(400, 'department is required');
+  if (!businessId && !businessCode) {
+    throw new HttpError(400, 'business_id or business_code is required');
+  }
+  if (businessId) assertUuid(businessId, 'business_id');
+
+  const result = await claimDesk({ department, businessId, businessCode, message });
   if (result.notFound) throw new HttpError(404, 'no agent for that business and department');
   if (result.suspended) {
     res.status(423).json({ ok: false, status: 'SUSPENDED',
@@ -2810,23 +2887,16 @@ app.post('/api/internal/agents/checkout', wrap(async (req, res) => {
   // it has learnt from the jobs before this one. Skills are what the desk
   // can do; memory is what it knows about this particular business, and a
   // desk without it starts every run as a stranger.
-  const [skills, memory] = await Promise.all([
-    readEnabledSkills(result.agent.id),
-    readMemory(q, result.agent.id),
-  ]);
-  res.json({ ok: true, agent: result.agent, skills, memory });
+  res.json({ ok: true, agent: result.agent, skills: result.skills, memory: result.memory });
 }));
 
-/** File a draft for human review. */
-app.post('/api/internal/approvals', wrap(async (req, res) => {
-  const agentId = assertUuid(req.body?.agent_id, 'agent_id');
-  const payload = req.body?.payload ?? req.body?.payload_json;
-  if (!payload || typeof payload !== 'object') {
-    throw new HttpError(400, 'payload object is required');
-  }
-  if (!payload.draft) throw new HttpError(400, 'payload.draft is required');
-
-  const result = await tx(async (client) => {
+/**
+ * Put a draft in the queue. The one way a PENDING row is created, whether the
+ * draft came from n8n or from the backend's own runner — so the promise that
+ * nothing reaches a customer unread is kept in a single place.
+ */
+async function fileDraft({ agentId, payload, actor = 'n8n' }) {
+  return tx(async (client) => {
     const { rows: agents } = await client.query(
       `SELECT ag.id, ag.business_id, ag.status, ag.removed_at, b.is_active
          FROM agents ag JOIN businesses b ON b.id = ag.business_id
@@ -2855,11 +2925,23 @@ app.post('/api/internal/approvals', wrap(async (req, res) => {
       agentId: agent.id,
       approvalId: approval.id,
       action: 'DRAFT_SUBMITTED',
-      actor: 'n8n',
+      actor,
       detail: { type: payload.type ?? null, channel: payload.channel ?? null },
     });
     return { approval };
   });
+}
+
+/** File a draft for human review. */
+app.post('/api/internal/approvals', wrap(async (req, res) => {
+  const agentId = assertUuid(req.body?.agent_id, 'agent_id');
+  const payload = req.body?.payload ?? req.body?.payload_json;
+  if (!payload || typeof payload !== 'object') {
+    throw new HttpError(400, 'payload object is required');
+  }
+  if (!payload.draft) throw new HttpError(400, 'payload.draft is required');
+
+  const result = await fileDraft({ agentId, payload });
 
   if (result.notFound) throw new HttpError(404, 'agent not found');
   if (result.suspended) {
@@ -3388,15 +3470,9 @@ app.post('/api/internal/posts/:id/targets', wrap(async (req, res) => {
  * makes on its way out, it can only move an agent to IDLE, and blocking it
  * would strand a desk in WORKING until the business came back.
  */
-app.post('/api/internal/agents/:id/release', wrap(async (req, res) => {
-  const agentId = assertUuid(req.params.id, 'agent_id');
-  const status = req.body?.status ?? 'IDLE';
-  if (!['IDLE', 'WORKING'].includes(status)) {
-    throw new HttpError(400, 'status must be IDLE or WORKING');
-  }
-  const message = req.body?.message ? String(req.body.message).slice(0, 500) : null;
-
-  const agent = await tx(async (client) => {
+/** Hand a desk back. PAUSED still wins, through settleAgent(). */
+async function releaseDesk(agentId, message = null, status = 'IDLE', actor = 'n8n') {
+  return tx(async (client) => {
     const { rows } = await client.query(
       `SELECT id, business_id FROM agents WHERE id = $1`, [agentId]);
     if (!rows[0]) return undefined;
@@ -3407,11 +3483,22 @@ app.post('/api/internal/agents/:id/release', wrap(async (req, res) => {
       businessId: rows[0].business_id,
       agentId,
       action: 'AGENT_RELEASE',
-      actor: 'n8n',
+      actor,
       detail: { status, agent_paused: settled === null, message },
     });
     return settled;
   });
+}
+
+app.post('/api/internal/agents/:id/release', wrap(async (req, res) => {
+  const agentId = assertUuid(req.params.id, 'agent_id');
+  const status = req.body?.status ?? 'IDLE';
+  if (!['IDLE', 'WORKING'].includes(status)) {
+    throw new HttpError(400, 'status must be IDLE or WORKING');
+  }
+  const message = req.body?.message ? String(req.body.message).slice(0, 500) : null;
+
+  const agent = await releaseDesk(agentId, message, status);
 
   if (agent === undefined) throw new HttpError(404, 'agent not found');
   res.json({ ok: true, agent, paused: agent === null });
@@ -3421,6 +3508,9 @@ app.post('/api/internal/agents/:id/release', wrap(async (req, res) => {
 // The inbox, the orders and the money live in commerce.js; the live streams
 // in live.js. Both are handed the same helpers this file uses, so there is
 // one tenant filter, one logger, one gate — not three copies of each.
+
+/** What desks.js is allowed to do: claim, file, release. Nothing else. */
+const deskContext = (business = null) => ({ claimDesk, fileDraft, releaseDesk, business });
 
 const moduleContext = {
   q, tx, wrap, HttpError, assertUuid, businessClause, scopeFor, requireOwner,

@@ -31,6 +31,8 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/notes.js` | The Secretary's book. Internal only — nothing here is sent. |
 | `backend/memory.js` | The office server: what each desk remembers between runs. |
 | `backend/setup.js` | Standing up a deployment that has no shell. Once, and never again. |
+| `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
+| `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -442,6 +444,29 @@ the realtime path depends on triggers.
   already in a shell history and a proxy log) and returned once; a forgotten
   one is `scripts/reset-password.js`, as it always was. It does not replace
   `create-user.js` — on anything with a shell, use the script.
+- **A desk can draft without n8n, and it is the same desk.** `desks.js` runs
+  the loop `workflow_sales_lead.json` runs — claim, prompt from skills and
+  memory, ask the model, file for a human — in the backend's own process, for
+  deployments with nowhere to put n8n. What keeps this from being a second
+  system is that it owns none of the steps: `claimDesk()`, `fileDraft()` and
+  `releaseDesk()` were pulled out of the internal routes so the route and the
+  runner call the *same* functions. There is still one way an agent reaches
+  WORKING, one way a PENDING row is created, and one gate. `deskContext()` is
+  all `desks.js` is handed, so it cannot grow a second way to do either.
+  **It drafts; it never sends.** Dispatch still belongs to the approval
+  registry and its workflows.
+- **Every exit from a job releases the desk.** A model that timed out, refused,
+  returned nothing, or a floor that was paused mid-job — all of them land in
+  the same `catch`, which releases and then rethrows. A desk left `WORKING` on
+  a job nobody is coming back for is worse than no automation at all, which is
+  why the marketing workflow has `Let The Desk Go`; the in-process runner owes
+  the same debt and pays it in one place rather than per branch.
+- **One model client, OpenAI-shaped.** `model.js` speaks
+  `/v1/chat/completions` and nothing else, because that is what Groq, Together,
+  OpenRouter, DeepSeek, Mistral, OpenAI *and* Ollama all serve. Switching
+  between a laptop's Ollama and a hosted endpoint is `MODEL_BASE_URL`, not a
+  branch. It never decides whether anything is sent, and an empty completion is
+  an error rather than a blank card in somebody's queue.
 - **Parameterised SQL only.** Validate ids with `assertUuid()`.
 - **Every state transition writes `action_logs`,** naming the person (`actor` is the
   user's email, `actor_user_id` the row) or `n8n` for an automated one.
