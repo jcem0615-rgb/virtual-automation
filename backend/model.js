@@ -56,7 +56,11 @@ export function describeModel() {
  * person can act on — a model that is merely unreachable must not read as
  * a desk that had nothing to say.
  */
-export async function complete({ system, user, maxTokens = 600, temperature = 0.4 }) {
+export async function complete({
+  system, user,
+  maxTokens = Number(process.env.MODEL_MAX_TOKENS ?? 600),
+  temperature = 0.4,
+}) {
   const url = baseUrl();
   if (!url) {
     throw new Error(
@@ -79,6 +83,16 @@ export async function complete({ system, user, maxTokens = 600, temperature = 0.
     temperature,
     stream: false,
   };
+
+  // A reasoning model spends part of max_tokens thinking before it writes a
+  // word, and that thinking is billed and capped alongside the answer —
+  // gpt-oss-20b burnt 356 output tokens on a two-line quote until this was
+  // turned down, and at a low cap it produced the reasoning and then had
+  // nothing left to say. Only sent when asked for, because a provider that
+  // does not know the field rejects the whole call.
+  if (process.env.MODEL_REASONING_EFFORT) {
+    body.reasoning_effort = process.env.MODEL_REASONING_EFFORT;
+  }
 
   const control = new AbortController();
   const timer = setTimeout(() => control.abort(), DEFAULT_TIMEOUT_MS);
@@ -111,11 +125,19 @@ export async function complete({ system, user, maxTokens = 600, temperature = 0.
     throw new Error(`the model returned something that is not JSON: ${text.slice(0, 200)}`);
   }
 
-  const draft = parsed?.choices?.[0]?.message?.content?.trim();
+  const choice = parsed?.choices?.[0];
+  const draft = choice?.message?.content?.trim();
   if (!draft) {
     // An empty completion is not an error to the provider but it is to us:
-    // filing a blank draft would put an empty card in somebody's queue.
-    throw new Error('the model returned an empty answer');
+    // filing a blank draft would put an empty card in somebody's queue. The
+    // usual cause is worth naming, because the fix is a number rather than a
+    // bug — a reasoning model that spent the whole budget thinking.
+    const thought = choice?.message?.reasoning ? ' It returned reasoning but no answer' : '';
+    const stopped = choice?.finish_reason === 'length'
+      ? `, and stopped at the ${maxTokens}-token limit` : '';
+    throw new Error(
+      `the model returned an empty answer.${thought}${stopped}`
+      + '. Raise MODEL_MAX_TOKENS, or set MODEL_REASONING_EFFORT=low.');
   }
   return draft;
 }
