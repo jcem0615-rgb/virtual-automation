@@ -100,13 +100,16 @@ tunnel address, then redeploy:
 | `N8N_LIVE_WEBHOOK_URL` | `<tunnel>/webhook/live-sync` |
 | `N8N_MARKETING_WEBHOOK_URL` | `<tunnel>/webhook/marketing-post` |
 
-Unset, the backend does not pretend. Three of these — dispatch, post sync and
-chat — fall through to the senders in the backend's own process, which cover
-Messenger, Instagram, Facebook pages and email but not the three marketplaces.
-The other four have nothing behind them, so an approval under one of those is
-recorded as having nowhere to go rather than looking sent. Either way a
-workflow wins wherever its variable is set, so setting these is what puts your
-own n8n back in charge.
+Unset, the backend does not pretend. Four of these — dispatch, post sync, chat
+and product sync — fall through to the senders in the backend's own process,
+which cover Messenger, Instagram, Facebook pages, email, and Shopee and Lazada
+chat and listings. The other three have nothing behind them, so an approval
+under one of those is recorded as having nowhere to go rather than looking
+sent. TikTok Shop and taking a Shopee listing down are never sent in-process
+and say so by name. Either way a workflow wins wherever its variable is set, so
+setting these is what puts your own n8n back in charge — which is also how you
+get the marketplace senders that have actually been run against the real
+platforms, rather than the in-process ones that have not.
 
 ## 7 — Prove the loop
 

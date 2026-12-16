@@ -911,6 +911,7 @@ async function sendInProcess(approval, payload, extra) {
     const out = await sendApproval({
       recordSentMessage: outbound.recordSentMessage,
       recordPostTarget,
+      recordProductListing: (args) => recordProductListing({ ...args, actor: 'sender' }),
       credentialsFor: credentialsForAccount,
       accountFor: readAccountRow,
     }, { approval, payload, extra });
@@ -3367,14 +3368,14 @@ app.get('/api/internal/accounts/:id/credentials', wrap(async (req, res) => {
   });
 }));
 
-/** n8n reports what happened to one product listing. */
-app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
-  const productId = assertUuid(req.params.id, 'product_id');
-  const accountId = assertUuid(req.body?.account_id, 'account_id');
-  const state = req.body?.state;
-  if (!['LISTED', 'FAILED', 'NOT_LISTED'].includes(state)) {
-    throw new HttpError(400, 'state must be LISTED, FAILED or NOT_LISTED');
-  }
+/**
+ * Write down what one shop did with one listing. Shared by the route n8n
+ * reports to and by the in-process sender, so a listing's state can only
+ * ever be set one way — and the delete-after-delist decision is made in one
+ * place rather than twice.
+ */
+async function recordProductListing({ productId, accountId, state, externalId = null,
+                                      error = null, delisting = false, actor = 'n8n' }) {
   const product = await readProduct(productId);
   if (!product) throw new HttpError(404, 'product not found');
 
@@ -3386,13 +3387,13 @@ app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
               last_synced_at = now(),
               last_error = $5
         WHERE product_id = $1 AND account_id = $2`,
-      [productId, accountId, state, req.body?.external_id ?? null, req.body?.error ?? null],
+      [productId, accountId, state, externalId, error],
     );
     await client.query(
       `UPDATE platform_accounts
           SET last_synced_at = now(), last_error = $2
         WHERE id = $1`,
-      [accountId, state === 'FAILED' ? (req.body?.error ?? 'listing failed') : null],
+      [accountId, state === 'FAILED' ? (error ?? 'listing failed') : null],
     );
     // Listed anywhere at all means the product is out there.
     await client.query(
@@ -3408,15 +3409,15 @@ app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
     await logAction(client, {
       businessId: product.business_id,
       action: state === 'LISTED' ? 'PRODUCT_LISTED' : 'PRODUCT_LISTING_FAILED',
-      actor: 'n8n',
-      detail: { sku: product.sku, state, error: req.body?.error ?? null },
+      actor,
+      detail: { sku: product.sku, state, error },
     });
 
     // A delete that was waiting on the shops happens here, once none of them
     // still carries it and none is still mid-flight. A shop that refused to
     // take it down keeps the product alive on purpose: deleting it here would
     // leave a listing out there with nothing behind it.
-    if (req.body?.delisting === true) {
+    if (delisting === true) {
       const { rows } = await client.query(
         `SELECT count(*) FILTER (WHERE state IN ('LISTED','PUBLISH_PENDING','UPDATE_PENDING'))::int AS blocking,
                 count(*) FILTER (WHERE state = 'FAILED')::int AS failed
@@ -3426,11 +3427,28 @@ app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
         await logAction(client, {
           businessId: product.business_id,
           action: 'PRODUCT_DELETED',
-          actor: 'n8n',
+          actor,
           detail: { sku: product.sku, name: product.name, after: 'delist' },
         });
       }
     }
+  });
+}
+
+/** n8n reports what happened to one product listing. */
+app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
+  const productId = assertUuid(req.params.id, 'product_id');
+  const accountId = assertUuid(req.body?.account_id, 'account_id');
+  const state = req.body?.state;
+  if (!['LISTED', 'FAILED', 'NOT_LISTED'].includes(state)) {
+    throw new HttpError(400, 'state must be LISTED, FAILED or NOT_LISTED');
+  }
+
+  await recordProductListing({
+    productId, accountId, state,
+    externalId: req.body?.external_id ?? null,
+    error: req.body?.error ?? null,
+    delisting: req.body?.delisting === true,
   });
 
   res.json({ ok: true, product: await readProduct(productId) });

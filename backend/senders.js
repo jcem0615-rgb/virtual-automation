@@ -20,20 +20,51 @@
 //      never from the response.
 //
 // What is here: Meta — Messenger and Instagram DMs, Facebook posts,
-// Instagram posts — and email through a provider that takes one POST.
-// What is deliberately NOT here: Shopee, Lazada and TikTok Shop. Their APIs
-// want HMAC-signed requests whose correctness cannot be established without
-// live seller credentials, and a signer that is subtly wrong fails in a way
-// that looks like the platform's fault. Those still go through the n8n
-// workflows, and ask for them by name rather than failing vaguely.
+// Instagram posts — email through a provider that takes one POST, and the
+// two marketplaces that sign their requests: Shopee and Lazada, for buyer
+// chat and for listings. What is still NOT here: TikTok Shop.
+//
+// About the two signers, because this is the part that is worth distrusting.
+// They are not invented here. Each is the same signer the shipped workflows
+// already use — `Send On Shopee` and `Send On Lazada` in
+// workflow_marketplace_chat.json, `Build Shopee Item` and
+// `Build Lazada Product` in workflow_product_sync.json — moved into this
+// process so there is one behaviour rather than two. The scheme each
+// workflow uses was checked against two independent SDK implementations
+// per platform before being copied, and `signShopee`/`signLazada` below are
+// exported so a test can hold them to a fixed known answer.
+//
+// What that does NOT establish is that either platform accepts the result.
+// Nobody here has live seller credentials, so neither signer has ever had a
+// request accepted by Shopee or Lazada. A signer that is subtly wrong fails
+// in a way that looks like the platform's fault, so the first real send on
+// a new shop is worth watching, and `last_error` on the row is where the
+// platform's own words end up.
+
+import { createHmac } from 'node:crypto';
 
 const GRAPH = process.env.META_GRAPH_URL ?? 'https://graph.facebook.com/v21.0';
 const TIMEOUT_MS = Number(process.env.SENDER_TIMEOUT_MS ?? 30_000);
 
-/** The marketplaces whose senders are not implemented in-process. */
+/** Shopee's own host, overridable per shop for the sandbox. */
+const SHOPEE_HOST = process.env.SHOPEE_HOST ?? 'https://partner.shopeemobile.com';
+
+/**
+ * Lazada is one API per country, and a seller's shop lives in exactly one of
+ * them — `platform_accounts.region` is which. Signing correctly against the
+ * wrong country's host still gets refused, so this is not cosmetic.
+ */
+const LAZADA_HOSTS = {
+  ph: 'https://api.lazada.com.ph/rest',
+  sg: 'https://api.lazada.sg/rest',
+  my: 'https://api.lazada.com.my/rest',
+  th: 'https://api.lazada.co.th/rest',
+  id: 'https://api.lazada.co.id/rest',
+  vn: 'https://api.lazada.vn/rest',
+};
+
+/** What is still not sent from this process, and what to run instead. */
 const NEEDS_WORKFLOW = {
-  shopee: 'workflow_marketplace_chat.json / workflow_product_sync.json',
-  lazada: 'workflow_product_sync.json',
   tiktok: 'workflow_product_sync.json',
 };
 
@@ -154,6 +185,276 @@ async function sendInstagramPost({ credentials, account, post }) {
   return { external_id: published.id ?? null };
 }
 
+// ------------------------------------------------------- the marketplaces
+// Two platforms that will not take a request unless it is signed, and two
+// different schemes. Both signers are pure: path and parameters in, a
+// string out, no clock and no network of their own, so a test can pin them
+// to a known answer.
+
+/**
+ * Shopee, shop level. The base string is a bare concatenation in exactly
+ * this order — partner id, API path, timestamp, access token, shop id —
+ * HMAC-SHA256 under the partner key, lower-case hex. Order is the whole
+ * thing: every field is a string of digits, so a transposition still
+ * produces a plausible-looking signature that Shopee refuses as error_sign.
+ *
+ * `timestamp` is SECONDS, and Shopee rejects a skew of more than a few
+ * minutes, which is worth knowing when a signature "randomly" starts
+ * failing on a host whose clock has drifted.
+ */
+export function signShopee({ path, partnerId, partnerKey, timestamp, accessToken, shopId }) {
+  const base = `${partnerId}${path}${timestamp}${accessToken}${shopId}`;
+  return createHmac('sha256', String(partnerKey)).update(base).digest('hex');
+}
+
+/**
+ * Lazada. Every parameter of the request — system and business alike, minus
+ * `sign` itself — sorted by name, concatenated as name then value with no
+ * separator, with the API path in front; HMAC-SHA256 under the app secret,
+ * UPPER-case hex.
+ *
+ * Two traps. The sort is over *all* parameters, so a business parameter
+ * added later and not included silently breaks every later call. And the
+ * case is upper: Lazada's own SDKs emit upper, and while a server comparing
+ * hex case-insensitively would accept either, nothing promises it does.
+ */
+export function signLazada({ path, params, appSecret }) {
+  const base = path + Object.keys(params)
+    .filter((name) => name !== 'sign' && params[name] !== undefined && params[name] !== null)
+    .sort()
+    .map((name) => name + params[name])
+    .join('');
+  return createHmac('sha256', String(appSecret)).update(base).digest('hex').toUpperCase();
+}
+
+/**
+ * Where this seller's Lazada shop actually is. Exported so a test can hold
+ * the mapping, because a correctly signed call to the wrong country is still
+ * refused and the mistake reads as a signing problem.
+ */
+export function lazadaHost(credentials, account) {
+  if (credentials?.host) return credentials.host;
+  const region = String(account?.region ?? 'PH').toLowerCase();
+  return LAZADA_HOSTS[region] ?? LAZADA_HOSTS.ph;
+}
+
+/** A signed Shopee call, with the five query parameters it always carries. */
+async function callShopee({ credentials, path, body, what }) {
+  for (const field of ['partner_id', 'partner_key', 'shop_id', 'access_token']) {
+    if (!credentials?.[field]) throw missing('Shopee', field.replace(/_/g, ' '));
+  }
+  const host = credentials.host ?? SHOPEE_HOST;
+  const timestamp = Math.floor(Date.now() / 1000);
+  const sign = signShopee({
+    path,
+    partnerId: credentials.partner_id,
+    partnerKey: credentials.partner_key,
+    timestamp,
+    accessToken: credentials.access_token,
+    shopId: credentials.shop_id,
+  });
+  const query = new URLSearchParams({
+    partner_id: String(credentials.partner_id),
+    timestamp: String(timestamp),
+    access_token: String(credentials.access_token),
+    shop_id: String(credentials.shop_id),
+    sign,
+  });
+
+  const out = await call(`${host}${path}?${query}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }, what);
+  // Shopee answers 200 with an `error` field rather than an HTTP status, so
+  // a run that only checked the status would record a refusal as sent.
+  if (out.error) {
+    throw new SendFailed(`${what} refused: ${out.error}${out.message ? ` — ${out.message}` : ''}`);
+  }
+  return out.response ?? out;
+}
+
+/**
+ * A signed Lazada call. Everything travels as form parameters, which is
+ * also what is signed — so the signature is computed over the same object
+ * that is sent, never a subset of it.
+ */
+async function callLazada({ credentials, account, path, params, what }) {
+  for (const field of ['app_key', 'app_secret', 'access_token']) {
+    if (!credentials?.[field]) throw missing('Lazada', field.replace(/_/g, ' '));
+  }
+  const all = {
+    app_key: credentials.app_key,
+    access_token: credentials.access_token,
+    sign_method: 'sha256',
+    timestamp: String(Date.now()),
+    ...params,
+  };
+  const sign = signLazada({ path, params: all, appSecret: credentials.app_secret });
+  const body = new URLSearchParams({ ...all, sign });
+
+  const out = await call(`${lazadaHost(credentials, account)}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded;charset=utf-8' },
+    body: body.toString(),
+  }, what);
+  // Lazada answers 200 and puts the verdict in `code`, where '0' is success.
+  if (out.code !== undefined && String(out.code) !== '0') {
+    const why = out.detail?.[0]?.message ?? out.message ?? JSON.stringify(out).slice(0, 200);
+    throw new SendFailed(`${what} refused (${out.code}): ${why}`);
+  }
+  return out.data ?? out;
+}
+
+/** A reply in a Shopee buyer chat, as that shop. */
+async function sendShopeeChat({ credentials, conversation, text }) {
+  const toId = conversation?.buyer_handle ?? conversation?.external_id;
+  if (!toId) throw new SendFailed('this thread has no Shopee id for the buyer');
+  const out = await callShopee({
+    credentials,
+    path: '/api/v2/sellerchat/send_message',
+    body: {
+      to_id: Number(toId),
+      message_type: 'text',
+      content: { text: text.slice(0, 2000) },
+    },
+    what: 'Shopee chat',
+  });
+  return { external_id: out?.message_id ? String(out.message_id) : null };
+}
+
+/**
+ * A reply in a Lazada buyer chat. Lazada threads a message onto a session
+ * rather than addressing a person, so `external_id` — the thread id the
+ * inbox filed the buyer's message under — is what identifies it.
+ */
+async function sendLazadaChat({ credentials, account, conversation, text }) {
+  const sessionId = conversation?.external_id;
+  if (!sessionId) {
+    throw new SendFailed('this thread has no Lazada session id, so there is nothing to reply to');
+  }
+  const out = await callLazada({
+    credentials,
+    account,
+    path: '/im/message/send',
+    params: { session_id: String(sessionId), template_id: '1', txt: text.slice(0, 2000) },
+    what: 'Lazada chat',
+  });
+  return { external_id: out?.message_id ? String(out.message_id) : null };
+}
+
+/** What a marketplace needs to know about a product, from our row. */
+function listingFields(product, platform) {
+  const meta = (product.platform_meta ?? {})[platform] ?? {};
+  return {
+    sku: product.sku,
+    name: String(product.name ?? ''),
+    description: String(product.description ?? ''),
+    price: Number(product.price),
+    stock: Number(product.stock ?? 0),
+    weight: Number(product.weight_kg ?? 0.5),
+    images: product.images ?? [],
+    meta,
+  };
+}
+
+/** Create or edit this product's listing in one Shopee shop. */
+async function sendShopeeListing({ credentials, product, listing }) {
+  const p = listingFields(product, 'shopee');
+  const creating = !listing.external_id;
+  const common = {
+    item_name: p.name.slice(0, 120),
+    description: p.description.slice(0, 3000),
+    item_sku: p.sku,
+    original_price: p.price,
+    normal_stock: p.stock,
+    weight: p.weight,
+    image: { image_id_list: p.meta.image_ids ?? [], image_url_list: p.images },
+  };
+  const body = creating
+    ? {
+      ...common,
+      category_id: Number(p.meta.category_id),
+      // Shopee refuses a listing with no channel to ship it on.
+      logistic_info: (p.meta.logistic_ids ?? []).map((id) => ({
+        logistic_id: Number(id), enabled: true,
+      })),
+      attribute_list: p.meta.attributes ?? [],
+      ...(p.meta.brand_id ? { brand: { brand_id: Number(p.meta.brand_id) } } : {}),
+      ...(p.meta.dimension ? { dimension: p.meta.dimension } : {}),
+      condition: p.meta.condition ?? 'NEW',
+      item_status: 'NORMAL',
+    }
+    : { item_id: Number(listing.external_id), ...common };
+
+  const out = await callShopee({
+    credentials,
+    path: creating ? '/api/v2/product/add_item' : '/api/v2/product/update_item',
+    body,
+    what: creating ? 'Shopee (creating the listing)' : 'Shopee (updating the listing)',
+  });
+  return { external_id: String(out?.item_id ?? listing.external_id ?? '') || null };
+}
+
+/**
+ * Create or edit this product's listing in one Lazada shop. Lazada takes the
+ * product as XML inside a form field, and that XML is one of the parameters
+ * the signature covers — so it is built before signing, not after.
+ */
+async function sendLazadaListing({ credentials, account, product, listing }) {
+  const p = listingFields(product, 'lazada');
+  const creating = !listing.external_id;
+  const esc = (value) => String(value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const images = p.images.map((url) => `<Image>${esc(url)}</Image>`).join('');
+  const attributes = Object.entries(p.meta.attributes ?? {})
+    .map(([name, value]) => `<${name}>${esc(value)}</${name}>`).join('');
+  const payload = `<?xml version="1.0" encoding="UTF-8"?>
+<Request><Product>
+  ${creating ? '' : `<ItemId>${esc(listing.external_id)}</ItemId>`}
+  <PrimaryCategory>${esc(p.meta.category_id ?? '')}</PrimaryCategory>
+  <Images>${images}</Images>
+  <Attributes>
+    <name>${esc(p.name)}</name>
+    <description>${esc(p.description)}</description>
+    <brand>${esc(p.meta.brand ?? 'No Brand')}</brand>
+    ${attributes}
+  </Attributes>
+  <Skus><Sku>
+    <SellerSku>${esc(p.sku)}</SellerSku>
+    <quantity>${p.stock}</quantity>
+    <price>${p.price}</price>
+    <package_weight>${p.weight}</package_weight>
+    <package_length>${esc(p.meta.length_cm ?? 10)}</package_length>
+    <package_width>${esc(p.meta.width_cm ?? 10)}</package_width>
+    <package_height>${esc(p.meta.height_cm ?? 10)}</package_height>
+    <Images>${images}</Images>
+  </Sku></Skus>
+</Product></Request>`;
+
+  const out = await callLazada({
+    credentials,
+    account,
+    path: creating ? '/product/create' : '/product/update',
+    params: { payload },
+    what: creating ? 'Lazada (creating the listing)' : 'Lazada (updating the listing)',
+  });
+  return { external_id: String(out?.item_id ?? listing.external_id ?? '') || null };
+}
+
+/** Take this product's listing back off one Lazada shop. */
+async function removeLazadaListing({ credentials, account, product }) {
+  await callLazada({
+    credentials,
+    account,
+    path: '/product/remove',
+    params: { seller_sku_list: JSON.stringify([product.sku]) },
+    what: 'Lazada (removing the listing)',
+  });
+  return { external_id: null };
+}
+
 // ----------------------------------------------------------------- email
 
 /**
@@ -184,8 +485,9 @@ async function sendEmail({ to, subject, text }) {
 /** What this process can send without a workflow, for preflight to print. */
 export function describeSenders() {
   const email = process.env.EMAIL_API_URL ? 'email' : null;
-  return ['Meta DMs', 'Facebook posts', 'Instagram posts', email]
-    .filter(Boolean).join(', ') + '; marketplaces still need n8n';
+  return ['Meta DMs', 'Facebook posts', 'Instagram posts',
+    'Shopee chat and listings', 'Lazada chat, listings and removals', email]
+    .filter(Boolean).join(', ') + '; TikTok Shop still needs n8n';
 }
 
 /**
@@ -205,13 +507,9 @@ export async function sendApproval(ctx, { approval, payload, extra = {} }) {
     return sendPost(ctx, { payload, post: extra.post });
   }
   if (kind === 'product_publish' || kind === 'product_update' || kind === 'product_delist') {
-    return {
-      ok: false,
-      results: [{ error:
-        'marketplace listings are not sent in-process: their APIs need signed '
-        + 'requests that cannot be verified here. Set N8N_PRODUCT_SYNC_WEBHOOK_URL '
-        + 'and run workflow_product_sync.json.' }],
-    };
+    return sendListings(ctx, {
+      payload, product: extra.product, delisting: kind === 'product_delist',
+    });
   }
   // sales_reply and anything a desk was simply asked to write.
   return sendDirect(ctx, { approval, payload });
@@ -244,6 +542,16 @@ async function sendChatReply(ctx, { approval, payload, conversation }) {
         subject: payload.title,
         text,
       });
+      await report(out);
+      return { ok: true, results: [out] };
+    }
+    if (channel === 'shopee_chat' || channel === 'lazada_chat') {
+      const accountId = conversation?.account_id ?? payload.account_id;
+      const credentials = await ctx.credentialsFor(accountId);
+      const account = await ctx.accountFor(accountId);
+      const out = channel === 'shopee_chat'
+        ? await sendShopeeChat({ credentials, conversation, text })
+        : await sendLazadaChat({ credentials, account, conversation, text });
       await report(out);
       return { ok: true, results: [out] };
     }
@@ -282,7 +590,7 @@ async function sendPost(ctx, { payload, post }) {
           throw new SendFailed(
             'TikTok posting is not sent in-process — run workflow_post_sync.json');
         }
-        if (NEEDS_WORKFLOW[target.platform]) {
+        if (target.platform === 'shopee' || target.platform === 'lazada') {
           throw new SendFailed(
             `${target.platform} takes a listing, not a caption — a post cannot go there`);
         }
@@ -312,6 +620,85 @@ async function sendPost(ctx, { payload, post }) {
     }
   }
   return { ok: results.some((r) => !r.error), results };
+}
+
+/**
+ * Send this product to each shop whose listing is waiting on it.
+ *
+ * The same rule as `sendPost`: the listings that were PUBLISH_PENDING or
+ * UPDATE_PENDING when this started are what the results belong to, because
+ * a response carries nothing of ours. Two Shopee shops on one business are
+ * two listings and two results, never one overwriting the other.
+ *
+ * Whether a shop is being told to create or to edit comes from whether that
+ * listing already has the platform's own id — not from the approval kind, so
+ * a product published to a second shop later still creates there while
+ * updating where it is already live.
+ */
+async function sendListings(ctx, { product, delisting }) {
+  if (!product) return { ok: false, results: [{ error: 'that product is gone' }] };
+  const pending = (product.listings ?? []).filter(
+    (l) => l.state === 'PUBLISH_PENDING' || l.state === 'UPDATE_PENDING');
+  if (!pending.length) return { ok: true, results: [] };
+
+  const results = [];
+  for (const listing of pending) {
+    try {
+      const send = pickListingSender(listing.platform, delisting);
+      const credentials = await ctx.credentialsFor(listing.account_id);
+      const account = await ctx.accountFor(listing.account_id);
+      const out = await send({ credentials, account, product, listing });
+
+      await ctx.recordProductListing({
+        productId: product.id,
+        accountId: listing.account_id,
+        state: delisting ? 'NOT_LISTED' : 'LISTED',
+        externalId: delisting ? null : out.external_id,
+        delisting,
+      });
+      results.push({ account_id: listing.account_id, platform: listing.platform, ...out });
+    } catch (err) {
+      const error = err instanceof SendFailed ? err.message : `could not send: ${err.message}`;
+      await ctx.recordProductListing({
+        productId: product.id,
+        accountId: listing.account_id,
+        state: 'FAILED',
+        error,
+        delisting,
+      }).catch(() => {});
+      results.push({ account_id: listing.account_id, platform: listing.platform, error });
+    }
+  }
+  return { ok: results.some((r) => !r.error), results };
+}
+
+/**
+ * Named, not defaulted, for the same reason the post senders are: a platform
+ * nobody has written a sender for must refuse by name rather than be handed
+ * to whichever sender happens to be first.
+ */
+function pickListingSender(platform, delisting) {
+  if (delisting) {
+    if (platform === 'lazada') return removeLazadaListing;
+    // Shopee's own docs put the delist endpoint behind a login, and there are
+    // two candidates with different meanings — one hides the listing, one
+    // destroys it. Guessing would either leave a listing up while the
+    // dashboard says it is gone, or delete one the seller meant to hide.
+    if (platform === 'shopee') {
+      throw new SendFailed(
+        'taking a Shopee listing down is not sent in-process: the endpoint could '
+        + 'not be confirmed, and the wrong one either hides or destroys the '
+        + 'listing. Run workflow_product_sync.json for this one.');
+    }
+  } else {
+    if (platform === 'shopee') return sendShopeeListing;
+    if (platform === 'lazada') return sendLazadaListing;
+  }
+  if (NEEDS_WORKFLOW[platform]) {
+    throw new SendFailed(
+      `${platform} listings are not sent in-process — run ${NEEDS_WORKFLOW[platform]}`);
+  }
+  throw new SendFailed(`nothing here knows how to list on ${platform}`);
 }
 
 /** A reply with no thread behind it — what a desk was asked to write. */

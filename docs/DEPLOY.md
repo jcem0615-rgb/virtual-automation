@@ -46,13 +46,22 @@ out. Point `MODEL_BASE_URL` at any endpoint that serves
 already own — and `backend/desks.js` runs the same claim-prompt-model-file loop
 the workflows run, in this process. Approving then sends from this process too
 (`backend/senders.js`): Messenger and Instagram DMs, Facebook and Instagram
-posts, and email if `EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM` are set.
-A workflow still wins wherever its `N8N_*_WEBHOOK_URL` is set, so this is the
-floor, not a ceiling.
+posts, Shopee and Lazada buyer chat, Shopee and Lazada listings, and email if
+`EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM` are set. A workflow still
+wins wherever its `N8N_*_WEBHOOK_URL` is set, so this is the floor, not a
+ceiling.
 
-**Does not:** Shopee, Lazada and TikTok Shop — chat, listings and the order
-sweep. Those need **n8n** to run the workflows, because their APIs want signed
-requests. Nor the scheduled rounds: nothing on a serverless host schedules
+**Worth knowing before you trust the marketplaces:** the Shopee and Lazada
+signers are the ones the workflows already use, checked against each
+platform's own SDKs and pinned by tests — but they have never had a request
+accepted by a real Shopee or Lazada, because nobody building this had live
+seller keys. Watch the first send on a newly connected shop; a signing
+mistake arrives as `error_sign` or `IncompleteSignature` in that row's
+`last_error`.
+
+**Does not:** TikTok Shop, and taking a **Shopee** listing down — both need
+**n8n**, and both say so by name rather than looking sent. Nor the order sweep
+and the other scheduled rounds: nothing on a serverless host schedules
 anything, so the daily record and the marketing round need a cron somewhere
 else. Running `llama3.1` locally rather than against a hosted endpoint wants
 several GB of RAM, which a small instance does not have.

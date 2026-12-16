@@ -481,16 +481,49 @@ the realtime path depends on triggers.
   when it started, so two pages on one platform are two results.
   What is here: Messenger and Instagram DMs, Facebook posts (`/photos` with a
   picture, `/feed` without), Instagram posts (container then publish, and a
-  container the platform refused is never published blind), and email through
-  a provider that takes one POST. What is deliberately **not** here: Shopee,
-  Lazada and TikTok Shop. Their APIs want HMAC-signed requests whose
-  correctness cannot be established without live seller credentials, and a
-  signer that is subtly wrong fails in a way that looks like the platform's
-  fault — so those name their workflow and are recorded as not sent, rather
-  than failing vaguely or looking sent. `senders.js` touches no table: it is
-  handed `credentialsFor`, `accountFor`, `recordPostTarget` and
-  `recordSentMessage`, which are the same functions the routes n8n reports to
-  call, so a copy's state can still only be set one way.
+  container the platform refused is never published blind), email through a
+  provider that takes one POST, and the two marketplaces that sign their
+  requests — Shopee and Lazada, for buyer chat and for listings. What is
+  still **not** here: TikTok Shop, and taking a Shopee listing down. Those
+  name their workflow and are recorded as not sent, rather than failing
+  vaguely or looking sent. `senders.js` touches no table: it is handed
+  `credentialsFor`, `accountFor`, `recordPostTarget`, `recordProductListing`
+  and `recordSentMessage`, which are the same functions the routes n8n
+  reports to call, so a copy's state can still only be set one way — the
+  delete-after-delist decision included.
+- **The two marketplace signers are copied, pinned and still unproven, and all
+  three of those matter.** `signShopee()` and `signLazada()` are not invented
+  in `senders.js`: they are the signers the shipped workflows already use
+  (`Send On Shopee`, `Send On Lazada`, `Build Shopee Item`,
+  `Build Lazada Product`), moved in so there is one behaviour rather than two.
+  Shopee's base string is a bare concatenation — partner id, API path,
+  timestamp in **seconds**, access token, shop id — HMAC-SHA256 under the
+  partner key, **lower**-case hex. Lazada's is the API path followed by every
+  parameter of the request, system and business alike minus `sign` itself,
+  sorted by name and concatenated as name then value, HMAC-SHA256 under the
+  app secret, **UPPER**-case hex. Each is a pure function, exported, and held
+  to a base string written out by hand in the tests, because every field on
+  the Shopee side is a string of digits: a transposition still produces a
+  plausible signature that Shopee answers with `error_sign`. Lazada's trap is
+  the opposite — the sort covers *all* parameters, so a business parameter
+  added later and left out of the signature breaks every call after it, which
+  is why `callLazada()` signs the same object it sends rather than a subset.
+  What none of that establishes is that either platform accepts the result:
+  nobody here has live seller keys, so neither signer has had a request
+  accepted by the real Shopee or Lazada, and `preflight.js` says so out loud.
+  Watch the first send on a newly connected shop; a signing mistake comes back
+  as `error_sign` or `IncompleteSignature` in `last_error`, not as a crash.
+- **Both marketplaces answer 200 and put the refusal in the body.** Shopee
+  returns an `error` field, Lazada a `code` that is `'0'` on success, so a
+  sender that only read the HTTP status would record a refusal as sent — which
+  is the exact failure the gate exists to prevent. `callShopee()` and
+  `callLazada()` check the body before anything is reported, and the tests
+  cover a wrong partner key reading as `unsent` with the thread back to `OPEN`.
+- **Lazada is one API per country.** `platform_accounts.region` picks the host
+  (`LAZADA_HOSTS`, defaulting to `ph`), and a correctly signed call to the
+  wrong country's host is still refused, so this is not cosmetic. A shop's
+  `credentials.host` overrides it, which is both how the sandbox is reached and
+  how the tests point at a mock — the same field the workflows read.
 - **One model client, OpenAI-shaped.** `model.js` speaks
   `/v1/chat/completions` and nothing else, because that is what Groq, Together,
   OpenRouter, DeepSeek, Mistral, OpenAI *and* Ollama all serve. Switching
@@ -679,10 +712,12 @@ means.
 would stop a real seller getting a real message out — an unset `CREDENTIALS_KEY`, the
 development `INTERNAL_TOKEN`, a connect redirect that is not https, an account whose keys
 will not decrypt, a webhook nobody set, workflows imported but never activated. It changes
-nothing and exits non-zero when something would genuinely break. The three webhooks
-`senders.js` stands in for — dispatch, post sync, chat — are warnings rather than stops,
-and each names the part that really is lost (the three marketplaces); the other four are
-still stops, because nothing in this process does their work. Run it after every
+nothing and exits non-zero when something would genuinely break. The four webhooks
+`senders.js` stands in for — dispatch, post sync, chat, product sync — are warnings
+rather than stops, and each names the part that really is lost (TikTok Shop, and taking a
+Shopee listing down); the other three are still stops, because nothing in this process
+does their work. It also warns, whenever the marketplaces are being sent in-process, that
+those two signers have never been accepted by the real platforms. Run it after every
 deployment change; it is faster than finding out from a customer.
 
 ## Known gaps (good next tasks)
@@ -747,10 +782,17 @@ deployment change; it is faster than finding out from a customer.
   otherwise by "this shop has exactly one stream open". TikTok Shop's order API does not
   carry the room, so on TikTok it is always the second. Two streams on one shop at once
   and neither is attributed.
-- The in-process senders cover Meta and email and nothing else. Shopee, Lazada and TikTok
-  Shop chat and listings still need n8n, and say so by name rather than failing vaguely.
-  Writing a signer for them is the work, and it cannot be verified without live seller
-  credentials — which is why it is a gap rather than a half-written branch.
+- The in-process senders now cover Shopee and Lazada as well as Meta and email, but
+  neither marketplace signer has ever had a request accepted by the real platform — see
+  the signer rule above. TikTok Shop is still n8n-only, and so is taking a **Shopee**
+  listing down: Shopee's own docs put the delist endpoint behind a login and the two
+  candidates differ in meaning (one hides the listing, one destroys it), so guessing
+  would either leave a listing up while the dashboard says it is gone, or delete one the
+  seller meant to hide. Lazada's `/product/remove` is confirmed and is implemented.
+- Lazada chat replies go to `/im/message/send` with `template_id: '1'`, which is what the
+  workflow has always sent. Lazada's IM templates are per seller, so a shop whose
+  template 1 is not a plain text message would need that number to come from the account
+  rather than a constant.
 - Email in-process needs `EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM`, shaped like
   Resend's one POST. Unset, an approved email reply is recorded as not sent, naming the
   three variables. There is still no mail sending anywhere else in the stack.

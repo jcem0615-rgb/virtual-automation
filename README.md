@@ -673,16 +673,24 @@ desk, so a model that times out does not leave one stuck on `WORKING`.
 
 **The sending half** is `backend/senders.js`, and it needs no configuration:
 with an `N8N_*_WEBHOOK_URL` unset, approving a row sends it from this process
-instead. Messenger and Instagram DMs, Facebook posts, Instagram posts, and
-email with `EMAIL_API_URL` / `EMAIL_API_KEY` / `EMAIL_FROM` set. Every sender
-reads the keys of the account it is sending as, so two Facebook pages on one
-business stay two pages.
+instead. Messenger and Instagram DMs, Facebook posts, Instagram posts, Shopee
+and Lazada buyer chat, Shopee and Lazada listings, and email with
+`EMAIL_API_URL` / `EMAIL_API_KEY` / `EMAIL_FROM` set. Every sender reads the
+keys of the account it is sending as, so two Facebook pages or two Shopee
+shops on one business stay two of each.
 
 Where a webhook **is** set it still wins, so a customised workflow is never
-quietly bypassed. Shopee, Lazada and TikTok Shop are not sent from here at all:
-their APIs need signed requests, so those copies are recorded as not sent and
-name the workflow to run. `node backend/scripts/preflight.js` prints which of
-the two you are getting.
+quietly bypassed. Two things are not sent from here and say so by name rather
+than looking sent: TikTok Shop, and taking a **Shopee** listing down.
+
+One thing to know before trusting the marketplaces. The Shopee and Lazada
+signers are the ones the workflows already use, checked against each
+platform's own SDKs and pinned by tests to a base string written out by hand
+— but nobody has live seller keys here, so **neither has ever had a request
+accepted by the real platform**. Watch the first send on a newly connected
+shop: a signing mistake comes back as `error_sign` (Shopee) or
+`IncompleteSignature` (Lazada) in that row's `last_error`, not as a crash.
+`node backend/scripts/preflight.js` prints all of this back to you.
 
 There is no test suite yet. Verify backend changes against a real Postgres —
 the realtime path runs on triggers, so mocks prove nothing.

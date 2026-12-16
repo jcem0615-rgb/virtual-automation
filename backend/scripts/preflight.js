@@ -183,8 +183,6 @@ console.log('\nAutomation');
 // named on each line, because that part really is lost.
 const hooks = {
   N8N_RETRY_WEBHOOK_URL: ['a rejected draft is revised', 'a rejected draft is never revised'],
-  N8N_PRODUCT_SYNC_WEBHOOK_URL: ['an approved listing reaches its shops',
-    'an approved listing never reaches its shops'],
   N8N_LIVE_WEBHOOK_URL: ['a live basket gets pinned and the room watched',
     'a live basket is never pinned and no room is watched'],
   N8N_MARKETING_WEBHOOK_URL: ['the Marketing desk can draft a promo',
@@ -200,21 +198,31 @@ for (const [name, [works, broken]] of Object.entries(hooks)) {
 // The three the in-process senders stand in for.
 const covered = {
   N8N_DISPATCH_WEBHOOK_URL: ['an approved reply goes out',
-    'Meta DMs and email go out from this process instead; a Shopee reply '
-    + 'filed under the old messenger_reply kind does not.'],
+    'Meta DMs, marketplace chat and email go out from this process instead.'],
   N8N_POST_SYNC_WEBHOOK_URL: ['an approved post reaches its pages',
     'Facebook and Instagram are posted from this process instead; TikTok '
     + 'is not, and reports FAILED saying so.'],
   N8N_CHAT_WEBHOOK_URL: ['an approved inbox reply reaches the buyer',
-    'Messenger, Instagram DMs and email are answered from this process '
-    + 'instead; Shopee, Lazada and TikTok chat are not, and are recorded '
-    + 'as not sent with the workflow named.'],
+    'Messenger, Instagram DMs, Shopee chat, Lazada chat and email are '
+    + 'answered from this process instead; TikTok DMs are not, and are '
+    + 'recorded as not sent with the workflow named.'],
+  N8N_PRODUCT_SYNC_WEBHOOK_URL: ['an approved listing reaches its shops',
+    'Shopee and Lazada listings are created and edited from this process '
+    + 'instead, and Lazada can also take one down; TikTok Shop, and taking '
+    + 'a Shopee listing down, are not and say so.'],
 };
 for (const [name, [works, instead]] of Object.entries(covered)) {
   if (url(name)) good(`${name} is set — ${works}`);
   else warn(`${name} is not set`, instead);
 }
 good(`without a workflow, this process can send: ${describeSenders()}`);
+if (!url('N8N_CHAT_WEBHOOK_URL') || !url('N8N_PRODUCT_SYNC_WEBHOOK_URL')) {
+  warn('the Shopee and Lazada signers have never been accepted by the real platforms',
+    'They are the same signers the workflows use, checked against those '
+    + 'platforms\u2019 own SDKs and pinned by tests, but nobody here has live '
+    + 'seller keys. Watch the first send on a new shop: a signing mistake '
+    + 'comes back as error_sign or IncompleteSignature in last_error.');
+}
 
 const reachable = async (name) => {
   const target = url(name);
