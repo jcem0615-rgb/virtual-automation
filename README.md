@@ -673,24 +673,26 @@ desk, so a model that times out does not leave one stuck on `WORKING`.
 
 **The sending half** is `backend/senders.js`, and it needs no configuration:
 with an `N8N_*_WEBHOOK_URL` unset, approving a row sends it from this process
-instead. Messenger and Instagram DMs, Facebook posts, Instagram posts, Shopee
-and Lazada buyer chat, Shopee and Lazada listings, and email with
-`EMAIL_API_URL` / `EMAIL_API_KEY` / `EMAIL_FROM` set. Every sender reads the
-keys of the account it is sending as, so two Facebook pages or two Shopee
-shops on one business stay two of each.
+instead. That is every channel the app has — Messenger and Instagram DMs,
+Facebook posts, Instagram posts, TikTok posts, buyer chat and listings on
+Shopee, Lazada and TikTok Shop, and email with `EMAIL_API_URL` /
+`EMAIL_API_KEY` / `EMAIL_FROM` set. Every sender reads the keys of the account
+it is sending as, so two Facebook pages or two Shopee shops on one business
+stay two of each.
 
 Where a webhook **is** set it still wins, so a customised workflow is never
-quietly bypassed. Two things are not sent from here and say so by name rather
-than looking sent: TikTok Shop, and taking a **Shopee** listing down.
+quietly bypassed. One thing is not sent from here and says so by name rather
+than looking sent: taking a listing **down** on Shopee or TikTok Shop.
 
-One thing to know before trusting the marketplaces. The Shopee and Lazada
-signers are the ones the workflows already use, checked against each
+One thing to know before trusting the marketplaces. The Shopee, Lazada and
+TikTok signers are the ones the workflows already use, checked against each
 platform's own SDKs and pinned by tests to a base string written out by hand
-— but nobody has live seller keys here, so **neither has ever had a request
+— but nobody has live seller keys here, so **none has ever had a request
 accepted by the real platform**. Watch the first send on a newly connected
-shop: a signing mistake comes back as `error_sign` (Shopee) or
-`IncompleteSignature` (Lazada) in that row's `last_error`, not as a crash.
-`node backend/scripts/preflight.js` prints all of this back to you.
+shop: a signing mistake comes back as `error_sign` (Shopee),
+`IncompleteSignature` (Lazada) or code `105000` (TikTok Shop) in that row's
+`last_error`, not as a crash. `node backend/scripts/preflight.js` prints all
+of this back to you.
 
 There is no test suite yet. Verify backend changes against a real Postgres —
 the realtime path runs on triggers, so mocks prove nothing.

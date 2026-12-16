@@ -19,27 +19,30 @@
 //   3. Which copy a result belongs to comes from the item that went in,
 //      never from the response.
 //
-// What is here: Meta — Messenger and Instagram DMs, Facebook posts,
-// Instagram posts — email through a provider that takes one POST, and the
-// two marketplaces that sign their requests: Shopee and Lazada, for buyer
-// chat and for listings. What is still NOT here: TikTok Shop.
+// What is here: every channel this app has. Meta — Messenger and Instagram
+// DMs, Facebook posts, Instagram posts — email through a provider that takes
+// one POST, and all three marketplaces: Shopee, Lazada and TikTok Shop, for
+// buyer chat and for listings, plus TikTok posts. The one thing still left
+// to a workflow is taking a listing *down* on Shopee or TikTok Shop, and
+// `DELIST_NEEDS_WORKFLOW` says why.
 //
-// About the two signers, because this is the part that is worth distrusting.
-// They are not invented here. Each is the same signer the shipped workflows
-// already use — `Send On Shopee` and `Send On Lazada` in
-// workflow_marketplace_chat.json, `Build Shopee Item` and
-// `Build Lazada Product` in workflow_product_sync.json — moved into this
-// process so there is one behaviour rather than two. The scheme each
-// workflow uses was checked against two independent SDK implementations
-// per platform before being copied, and `signShopee`/`signLazada` below are
-// exported so a test can hold them to a fixed known answer.
+// About the three signers, because this is the part that is worth
+// distrusting. They are not invented here. Each is the same signer the
+// shipped workflows already use — `Send On Shopee`, `Send On Lazada` and
+// `Send On TikTok` in workflow_marketplace_chat.json, `Build Shopee Item`,
+// `Build Lazada Product` and `Build TikTok Shop Product` in
+// workflow_product_sync.json, `Prepare TikTok Post` in
+// workflow_post_sync.json — moved into this process so there is one
+// behaviour rather than two. Each scheme was checked against independent SDK
+// implementations before being copied, and `signShopee`, `signLazada` and
+// `signTikTok` are exported so a test can hold each to a fixed known answer.
 //
-// What that does NOT establish is that either platform accepts the result.
-// Nobody here has live seller credentials, so neither signer has ever had a
-// request accepted by Shopee or Lazada. A signer that is subtly wrong fails
-// in a way that looks like the platform's fault, so the first real send on
-// a new shop is worth watching, and `last_error` on the row is where the
-// platform's own words end up.
+// What that does NOT establish is that the platforms accept the result.
+// Nobody here has live seller credentials, so no signer has ever had a
+// request accepted by the real Shopee, Lazada or TikTok. A signer that is
+// subtly wrong fails in a way that looks like the platform's fault, so the
+// first real send on a new shop is worth watching, and `last_error` on the
+// row is where the platform's own words end up.
 
 import { createHmac } from 'node:crypto';
 
@@ -48,6 +51,18 @@ const TIMEOUT_MS = Number(process.env.SENDER_TIMEOUT_MS ?? 30_000);
 
 /** Shopee's own host, overridable per shop for the sandbox. */
 const SHOPEE_HOST = process.env.SHOPEE_HOST ?? 'https://partner.shopeemobile.com';
+
+/**
+ * TikTok is two different APIs behind one connected account, and conflating
+ * them is the easy mistake. TikTok **Shop** — chat and listings — is the
+ * signed Partner API on one host, authenticated with `x-tts-access-token`.
+ * Putting a **post** up is the Content Posting API on another host, with no
+ * signature at all and a plain Bearer token. Same seller, same row in
+ * `platform_accounts`, nothing else in common.
+ */
+const TIKTOK_SHOP_HOST = process.env.TIKTOK_SHOP_HOST ?? 'https://open-api.tiktokglobalshop.com';
+const TIKTOK_CONTENT_HOST = process.env.TIKTOK_CONTENT_HOST ?? 'https://open.tiktokapis.com';
+const TIKTOK_VERSION = '202309';
 
 /**
  * Lazada is one API per country, and a seller's shop lives in exactly one of
@@ -63,8 +78,16 @@ const LAZADA_HOSTS = {
   vn: 'https://api.lazada.vn/rest',
 };
 
-/** What is still not sent from this process, and what to run instead. */
-const NEEDS_WORKFLOW = {
+/**
+ * Taking a listing down is only done here where the endpoint is confirmed.
+ * Shopee's sits behind a login and TikTok Shop's was not established from a
+ * source worth trusting, and in both cases the candidates differ in meaning:
+ * one hides the listing, one destroys it. Guessing would either leave a
+ * listing up while the dashboard says it is gone, or delete one the seller
+ * meant to hide. Lazada's `/product/remove` is confirmed and is implemented.
+ */
+const DELIST_NEEDS_WORKFLOW = {
+  shopee: 'workflow_product_sync.json',
   tiktok: 'workflow_product_sync.json',
 };
 
@@ -443,6 +466,156 @@ async function sendLazadaListing({ credentials, account, product, listing }) {
   return { external_id: String(out?.item_id ?? listing.external_id ?? '') || null };
 }
 
+/**
+ * TikTok Shop. The base string wraps the app secret around everything: the
+ * secret, the API path, the query parameters sorted as name+value, the
+ * request body verbatim, then the secret again. HMAC-SHA256 under that same
+ * secret, lower-case hex.
+ *
+ * `access_token` is excluded along with `sign` — it travels in a header, not
+ * the query, and signing it produces a signature TikTok will not reproduce.
+ * The body goes in as the exact string that is sent, which is why
+ * `callTikTokShop()` serialises once and both signs and sends that.
+ */
+export function signTikTok({ path, params, body = '', appSecret }) {
+  const sorted = Object.keys(params)
+    .filter((name) => name !== 'sign' && name !== 'access_token'
+      && params[name] !== undefined && params[name] !== null)
+    .sort()
+    .map((name) => name + params[name])
+    .join('');
+  const base = `${appSecret}${path}${sorted}${body}${appSecret}`;
+  return createHmac('sha256', String(appSecret)).update(base).digest('hex');
+}
+
+/** A signed TikTok Shop call: signature in the query, token in a header. */
+async function callTikTokShop({ credentials, path, method = 'POST', body, what }) {
+  for (const field of ['app_key', 'app_secret', 'access_token', 'shop_cipher']) {
+    if (!credentials?.[field]) throw missing('TikTok Shop', field.replace(/_/g, ' '));
+  }
+  const host = credentials.host ?? TIKTOK_SHOP_HOST;
+  const params = {
+    app_key: credentials.app_key,
+    shop_cipher: credentials.shop_cipher,
+    timestamp: String(Math.floor(Date.now() / 1000)),
+    version: TIKTOK_VERSION,
+  };
+  const payload = body === undefined ? '' : JSON.stringify(body);
+  const sign = signTikTok({ path, params, body: payload, appSecret: credentials.app_secret });
+
+  const out = await call(`${host}${path}?${new URLSearchParams({ ...params, sign })}`, {
+    method,
+    headers: {
+      'content-type': 'application/json',
+      'x-tts-access-token': String(credentials.access_token),
+    },
+    ...(body === undefined ? {} : { body: payload }),
+  }, what);
+  // Like the other two, TikTok Shop answers 200 and puts the verdict in the
+  // body — `code` 0 is success, anything else is a refusal.
+  if (out.code !== undefined && Number(out.code) !== 0) {
+    throw new SendFailed(`${what} refused (${out.code}): ${out.message ?? 'no reason given'}`);
+  }
+  return out.data ?? out;
+}
+
+/** A reply in a TikTok Shop buyer chat, on the conversation it belongs to. */
+async function sendTikTokChat({ credentials, conversation, text }) {
+  const conversationId = conversation?.external_id;
+  if (!conversationId) {
+    throw new SendFailed('this thread has no TikTok conversation id, so there is nothing to reply to');
+  }
+  const out = await callTikTokShop({
+    credentials,
+    path: `/customer_service/${TIKTOK_VERSION}/conversations/${conversationId}/messages`,
+    // `content` is itself a JSON string, not an object — TikTok reads the
+    // message out of a string field, and an object there is rejected.
+    body: { type: 'TEXT', content: JSON.stringify({ content: text.slice(0, 2000) }) },
+    what: 'TikTok Shop chat',
+  });
+  return { external_id: out?.message_id ? String(out.message_id) : null };
+}
+
+/** Create or edit this product's listing in one TikTok Shop. */
+async function sendTikTokListing({ credentials, product, listing }) {
+  const p = listingFields(product, 'tiktok');
+  const creating = !listing.external_id;
+  const out = await callTikTokShop({
+    credentials,
+    path: creating
+      ? `/product/${TIKTOK_VERSION}/products`
+      : `/product/${TIKTOK_VERSION}/products/${listing.external_id}`,
+    method: creating ? 'POST' : 'PUT',
+    body: {
+      title: p.name.slice(0, 255),
+      description: `<p>${p.description}</p>`,
+      category_id: String(p.meta.category_id ?? ''),
+      ...(p.meta.brand_id ? { brand_id: String(p.meta.brand_id) } : {}),
+      main_images: p.images.map((uri) => ({ uri })),
+      skus: [{
+        seller_sku: p.sku,
+        price: { amount: String(p.price), currency: product.currency ?? 'PHP' },
+        inventory: [{
+          warehouse_id: String(p.meta.warehouse_id ?? ''),
+          quantity: p.stock,
+        }],
+      }],
+      package_weight: { value: String(p.weight), unit: 'KILOGRAM' },
+    },
+    what: creating
+      ? 'TikTok Shop (creating the listing)'
+      : 'TikTok Shop (updating the listing)',
+  });
+  return { external_id: String(out?.product_id ?? listing.external_id ?? '') || null };
+}
+
+/**
+ * A post on TikTok, which is the other API entirely: no signature, a Bearer
+ * token, and `PULL_FROM_URL` so TikTok fetches the media from our server —
+ * the same reason an upload has to be a full address rather than a path.
+ *
+ * There is no endpoint to change a post once it is live, which `sendPost()`
+ * refuses before reaching here, and nothing to post without media.
+ */
+async function sendTikTokPost({ credentials, post }) {
+  const token = credentials?.access_token;
+  if (!token) throw missing('TikTok', 'access token');
+  if (!post.media_url) {
+    throw new SendFailed('TikTok needs an image or a video; this post has no media');
+  }
+  const isVideo = /\.(mp4|mov|webm)(\?|$)/i.test(post.media_url);
+  const host = credentials.content_host ?? TIKTOK_CONTENT_HOST;
+
+  const out = await call(
+    `${host}/v2/post/publish/${isVideo ? 'video' : 'content'}/init/`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({
+        post_info: {
+          title: String(post.title ?? '').slice(0, 90),
+          description: String(post.body ?? '').slice(0, 4000),
+          privacy_level: process.env.TIKTOK_PRIVACY_LEVEL ?? 'PUBLIC_TO_EVERYONE',
+        },
+        source_info: isVideo
+          ? { source: 'PULL_FROM_URL', video_url: post.media_url }
+          : { source: 'PULL_FROM_URL', photo_cover_index: 0, photo_images: [post.media_url] },
+        post_mode: 'DIRECT_POST',
+        media_type: isVideo ? 'VIDEO' : 'PHOTO',
+      }),
+    }, 'TikTok');
+
+  // This API reports in an `error` object whose code is 'ok' when nothing
+  // went wrong, so an empty-looking answer is not the same as a success.
+  const code = out?.error?.code;
+  if (code && code !== 'ok') {
+    throw new SendFailed(`TikTok refused it (${code}): ${out.error.message ?? 'no reason given'}`);
+  }
+  return { external_id: out?.data?.publish_id ? String(out.data.publish_id) : null };
+}
+
 /** Take this product's listing back off one Lazada shop. */
 async function removeLazadaListing({ credentials, account, product }) {
   await callLazada({
@@ -486,8 +659,10 @@ async function sendEmail({ to, subject, text }) {
 export function describeSenders() {
   const email = process.env.EMAIL_API_URL ? 'email' : null;
   return ['Meta DMs', 'Facebook posts', 'Instagram posts',
-    'Shopee chat and listings', 'Lazada chat, listings and removals', email]
-    .filter(Boolean).join(', ') + '; TikTok Shop still needs n8n';
+    'Shopee chat and listings', 'Lazada chat, listings and removals',
+    'TikTok Shop chat and listings', 'TikTok posts', email]
+    .filter(Boolean).join(', ')
+    + '; taking a Shopee or TikTok listing down still needs n8n';
 }
 
 /**
@@ -545,20 +720,20 @@ async function sendChatReply(ctx, { approval, payload, conversation }) {
       await report(out);
       return { ok: true, results: [out] };
     }
-    if (channel === 'shopee_chat' || channel === 'lazada_chat') {
+    const marketplaceChat = {
+      shopee_chat: sendShopeeChat,
+      lazada_chat: sendLazadaChat,
+      tiktok_dm: sendTikTokChat,
+    }[channel];
+    if (marketplaceChat) {
       const accountId = conversation?.account_id ?? payload.account_id;
       const credentials = await ctx.credentialsFor(accountId);
       const account = await ctx.accountFor(accountId);
-      const out = channel === 'shopee_chat'
-        ? await sendShopeeChat({ credentials, conversation, text })
-        : await sendLazadaChat({ credentials, account, conversation, text });
+      const out = await marketplaceChat({ credentials, account, conversation, text });
       await report(out);
       return { ok: true, results: [out] };
     }
-    const marketplace = Object.keys(NEEDS_WORKFLOW).find((p) => channel.startsWith(p));
-    throw new SendFailed(marketplace
-      ? `${marketplace} chat is not sent in-process — run ${NEEDS_WORKFLOW[marketplace]}`
-      : `nothing here knows how to send on "${channel || 'no channel'}"`);
+    throw new SendFailed(`nothing here knows how to send on "${channel || 'no channel'}"`);
   } catch (err) {
     const error = err instanceof SendFailed ? err.message : `could not send: ${err.message}`;
     await report({ error }).catch(() => {});
@@ -584,12 +759,12 @@ async function sendPost(ctx, { payload, post }) {
       // Named, not defaulted. A platform nobody has written a sender for must
       // refuse by name — falling through to the Facebook one would post a
       // business's caption to the wrong place and call it sent.
-      const send = { facebook: sendFacebookPost, instagram: sendInstagramPost }[target.platform];
+      const send = {
+        facebook: sendFacebookPost,
+        instagram: sendInstagramPost,
+        tiktok: sendTikTokPost,
+      }[target.platform];
       if (!send) {
-        if (target.platform === 'tiktok') {
-          throw new SendFailed(
-            'TikTok posting is not sent in-process — run workflow_post_sync.json');
-        }
         if (target.platform === 'shopee' || target.platform === 'lazada') {
           throw new SendFailed(
             `${target.platform} takes a listing, not a caption — a post cannot go there`);
@@ -680,23 +855,19 @@ async function sendListings(ctx, { product, delisting }) {
 function pickListingSender(platform, delisting) {
   if (delisting) {
     if (platform === 'lazada') return removeLazadaListing;
-    // Shopee's own docs put the delist endpoint behind a login, and there are
-    // two candidates with different meanings — one hides the listing, one
-    // destroys it. Guessing would either leave a listing up while the
-    // dashboard says it is gone, or delete one the seller meant to hide.
-    if (platform === 'shopee') {
+    if (DELIST_NEEDS_WORKFLOW[platform]) {
       throw new SendFailed(
-        'taking a Shopee listing down is not sent in-process: the endpoint could '
-        + 'not be confirmed, and the wrong one either hides or destroys the '
-        + 'listing. Run workflow_product_sync.json for this one.');
+        `taking a ${platform} listing down is not sent in-process: the endpoint `
+        + 'could not be confirmed, and the wrong one either hides or destroys the '
+        + `listing. Run ${DELIST_NEEDS_WORKFLOW[platform]} for this one.`);
     }
   } else {
-    if (platform === 'shopee') return sendShopeeListing;
-    if (platform === 'lazada') return sendLazadaListing;
-  }
-  if (NEEDS_WORKFLOW[platform]) {
-    throw new SendFailed(
-      `${platform} listings are not sent in-process — run ${NEEDS_WORKFLOW[platform]}`);
+    const send = {
+      shopee: sendShopeeListing,
+      lazada: sendLazadaListing,
+      tiktok: sendTikTokListing,
+    }[platform];
+    if (send) return send;
   }
   throw new SendFailed(`nothing here knows how to list on ${platform}`);
 }
