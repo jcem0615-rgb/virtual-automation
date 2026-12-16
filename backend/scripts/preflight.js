@@ -10,6 +10,7 @@ import { q, closePool, describeSsl } from '../db.js';
 import { credentialsKeyIsSet, REQUIRED_CREDENTIALS, decryptCredentials,
          missingCredentials } from '../secrets.js';
 import { authorizable } from '../oauth.js';
+import { describeSenders } from '../senders.js';
 import { BUSINESS_TYPES } from '../business-lines.js';
 
 const RED = '\x1b[31m'; const YEL = '\x1b[33m'; const GRN = '\x1b[32m';
@@ -174,15 +175,16 @@ for (const account of accounts) {
 
 // ------------------------------------------------------------- the workflows
 console.log('\nAutomation');
+//
+// Three of these have a sender in the backend's own process behind them now
+// (senders.js), so leaving them unset is a reduced deployment rather than a
+// broken one — and saying "never goes out" about a Facebook page that is
+// about to be posted to would be a lie. What the senders do not cover is
+// named on each line, because that part really is lost.
 const hooks = {
   N8N_RETRY_WEBHOOK_URL: ['a rejected draft is revised', 'a rejected draft is never revised'],
-  N8N_DISPATCH_WEBHOOK_URL: ['an approved reply goes out', 'an approved reply never goes out'],
-  N8N_POST_SYNC_WEBHOOK_URL: ['an approved post reaches its pages',
-    'an approved post never reaches its pages'],
   N8N_PRODUCT_SYNC_WEBHOOK_URL: ['an approved listing reaches its shops',
     'an approved listing never reaches its shops'],
-  N8N_CHAT_WEBHOOK_URL: ['an approved inbox reply reaches the buyer',
-    'an approved inbox reply never reaches the buyer'],
   N8N_LIVE_WEBHOOK_URL: ['a live basket gets pinned and the room watched',
     'a live basket is never pinned and no room is watched'],
   N8N_MARKETING_WEBHOOK_URL: ['the Marketing desk can draft a promo',
@@ -194,6 +196,25 @@ for (const [name, [works, broken]] of Object.entries(hooks)) {
     'docker-compose.yml sets all seven; a deployment that overrides the '
     + 'environment has to set them too.');
 }
+
+// The three the in-process senders stand in for.
+const covered = {
+  N8N_DISPATCH_WEBHOOK_URL: ['an approved reply goes out',
+    'Meta DMs and email go out from this process instead; a Shopee reply '
+    + 'filed under the old messenger_reply kind does not.'],
+  N8N_POST_SYNC_WEBHOOK_URL: ['an approved post reaches its pages',
+    'Facebook and Instagram are posted from this process instead; TikTok '
+    + 'is not, and reports FAILED saying so.'],
+  N8N_CHAT_WEBHOOK_URL: ['an approved inbox reply reaches the buyer',
+    'Messenger, Instagram DMs and email are answered from this process '
+    + 'instead; Shopee, Lazada and TikTok chat are not, and are recorded '
+    + 'as not sent with the workflow named.'],
+};
+for (const [name, [works, instead]] of Object.entries(covered)) {
+  if (url(name)) good(`${name} is set — ${works}`);
+  else warn(`${name} is not set`, instead);
+}
+good(`without a workflow, this process can send: ${describeSenders()}`);
 
 const reachable = async (name) => {
   const target = url(name);

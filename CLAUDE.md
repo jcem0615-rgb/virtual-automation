@@ -33,6 +33,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/setup.js` | Standing up a deployment that has no shell. Once, and never again. |
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
+| `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -453,14 +454,43 @@ the realtime path depends on triggers.
   runner call the *same* functions. There is still one way an agent reaches
   WORKING, one way a PENDING row is created, and one gate. `deskContext()` is
   all `desks.js` is handed, so it cannot grow a second way to do either.
-  **It drafts; it never sends.** Dispatch still belongs to the approval
-  registry and its workflows.
+  **It drafts; it never sends** — sending is `senders.js`, the next rule,
+  and the gate between them is the same one a workflow goes through.
 - **Every exit from a job releases the desk.** A model that timed out, refused,
   returned nothing, or a floor that was paused mid-job — all of them land in
   the same `catch`, which releases and then rethrows. A desk left `WORKING` on
   a job nobody is coming back for is worse than no automation at all, which is
   why the marketing workflow has `Let The Desk Go`; the in-process runner owes
   the same debt and pays it in one place rather than per branch.
+- **An approved thing can go out without n8n, and a workflow still wins.**
+  `senders.js` is the other half of `desks.js`: the desk runner lets a draft
+  be written with no workflow engine, and this lets the approved draft
+  actually leave the building. `dispatchApproval()` is where the two meet, and
+  the order is not negotiable — a registered kind's `N8N_*_WEBHOOK_URL` is
+  tried first wherever one is set, and only an unset webhook falls through to
+  `sendInProcess()`. A seller who has customised `workflow_approval_dispatch.json`
+  must keep getting it; these senders are the default for a deployment with
+  nowhere to run n8n, not a replacement for one that has it.
+  The three rules the workflows hold, this holds. **Every sender reads the
+  credentials of the account it is sending as** — `credentialsForAccount()`,
+  which is `GET /api/internal/accounts/:id/credentials` without the HTTP, log
+  line included; never `$env`, never a deployment-wide page. **A sender that
+  cannot do the job says so**, as a `FAILED` row with words a person can act
+  on. **Which copy a result belongs to comes from the item that went in** —
+  `sendPost()` walks the targets that were `PUBLISH_PENDING`/`UPDATE_PENDING`
+  when it started, so two pages on one platform are two results.
+  What is here: Messenger and Instagram DMs, Facebook posts (`/photos` with a
+  picture, `/feed` without), Instagram posts (container then publish, and a
+  container the platform refused is never published blind), and email through
+  a provider that takes one POST. What is deliberately **not** here: Shopee,
+  Lazada and TikTok Shop. Their APIs want HMAC-signed requests whose
+  correctness cannot be established without live seller credentials, and a
+  signer that is subtly wrong fails in a way that looks like the platform's
+  fault — so those name their workflow and are recorded as not sent, rather
+  than failing vaguely or looking sent. `senders.js` touches no table: it is
+  handed `credentialsFor`, `accountFor`, `recordPostTarget` and
+  `recordSentMessage`, which are the same functions the routes n8n reports to
+  call, so a copy's state can still only be set one way.
 - **One model client, OpenAI-shaped.** `model.js` speaks
   `/v1/chat/completions` and nothing else, because that is what Groq, Together,
   OpenRouter, DeepSeek, Mistral, OpenAI *and* Ollama all serve. Switching
@@ -469,7 +499,10 @@ the realtime path depends on triggers.
   an error rather than a blank card in somebody's queue.
 - **Parameterised SQL only.** Validate ids with `assertUuid()`.
 - **Every state transition writes `action_logs`,** naming the person (`actor` is the
-  user's email, `actor_user_id` the row) or `n8n` for an automated one.
+  user's email, `actor_user_id` the row) or `n8n` for an automated one — and `sender`
+  where it was the backend's own sender rather than a workflow, because on a deployment
+  with no n8n anywhere, writing `n8n` would be a lie in the one log a seller reads to
+  find out what happened.
 - `/api/internal/*` requires the `x-internal-token` header. It is for n8n, not the browser.
 
 ## Conventions
@@ -646,7 +679,10 @@ means.
 would stop a real seller getting a real message out — an unset `CREDENTIALS_KEY`, the
 development `INTERNAL_TOKEN`, a connect redirect that is not https, an account whose keys
 will not decrypt, a webhook nobody set, workflows imported but never activated. It changes
-nothing and exits non-zero when something would genuinely break. Run it after every
+nothing and exits non-zero when something would genuinely break. The three webhooks
+`senders.js` stands in for — dispatch, post sync, chat — are warnings rather than stops,
+and each names the part that really is lost (the three marketplaces); the other four are
+still stops, because nothing in this process does their work. Run it after every
 deployment change; it is faster than finding out from a customer.
 
 ## Known gaps (good next tasks)
@@ -711,6 +747,13 @@ deployment change; it is faster than finding out from a customer.
   otherwise by "this shop has exactly one stream open". TikTok Shop's order API does not
   carry the room, so on TikTok it is always the second. Two streams on one shop at once
   and neither is attributed.
+- The in-process senders cover Meta and email and nothing else. Shopee, Lazada and TikTok
+  Shop chat and listings still need n8n, and say so by name rather than failing vaguely.
+  Writing a signer for them is the work, and it cannot be verified without live seller
+  credentials — which is why it is a gap rather than a half-written branch.
+- Email in-process needs `EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM`, shaped like
+  Resend's one POST. Unset, an approved email reply is recorded as not sent, naming the
+  three variables. There is still no mail sending anywhere else in the stack.
 - `workflow_approval_dispatch.json` has real Meta and Shopee senders; the email branch is
   still a placeholder node, and a channel it does not route falls through to a no-op. An
   inbox reply does not come here at all — it goes to `N8N_CHAT_WEBHOOK_URL`. Its

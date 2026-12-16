@@ -643,6 +643,47 @@ Then approve or reject it in the dashboard and watch the desk change without a
 refresh. Approving calls the n8n dispatch webhook; rejecting replays the lead
 webhook with your feedback plus the draft that was turned down.
 
+## Running with no n8n at all
+
+Everything above drives the desks *by hand*. A deployment with nowhere to run a
+workflow engine — a free serverless tier, say — can have the backend do both
+halves itself. The gate does not move: a desk still files a `PENDING` row, and a
+human still approves it.
+
+**The drafting half** is `backend/desks.js`, behind one model endpoint:
+
+```bash
+MODEL_BASE_URL=https://api.groq.com/openai/v1   # or http://ollama:11434/v1
+MODEL_NAME=openai/gpt-oss-20b                   # or llama3.1
+MODEL_API_KEY=...                               # Ollama needs none
+```
+
+Then ask any desk for a draft, as the signed-in reviewer rather than as n8n:
+
+```bash
+curl -s -X POST localhost:4000/api/agents/$AGENT/ask \
+  -H 'content-type: application/json' -b cookies.txt \
+  -d '{"brief":"Quote a consumer-unit replacement for a 1990s townhouse"}'
+```
+
+It claims the desk, builds the prompt from that desk's enabled skills and its
+memory of this business, asks the model, and files the answer for approval —
+the same four steps `workflow_sales_lead.json` takes. Any exit releases the
+desk, so a model that times out does not leave one stuck on `WORKING`.
+
+**The sending half** is `backend/senders.js`, and it needs no configuration:
+with an `N8N_*_WEBHOOK_URL` unset, approving a row sends it from this process
+instead. Messenger and Instagram DMs, Facebook posts, Instagram posts, and
+email with `EMAIL_API_URL` / `EMAIL_API_KEY` / `EMAIL_FROM` set. Every sender
+reads the keys of the account it is sending as, so two Facebook pages on one
+business stay two pages.
+
+Where a webhook **is** set it still wins, so a customised workflow is never
+quietly bypassed. Shopee, Lazada and TikTok Shop are not sent from here at all:
+their APIs need signed requests, so those copies are recorded as not sent and
+name the workflow to run. `node backend/scripts/preflight.js` prints which of
+the two you are getting.
+
 There is no test suite yet. Verify backend changes against a real Postgres —
 the realtime path runs on triggers, so mocks prove nothing.
 
@@ -656,6 +697,9 @@ the realtime path runs on triggers, so mocks prove nothing.
 | `backend/db.js` | pg pool, `tx()` helper, reconnecting LISTEN client. |
 | `backend/auth.js` | scrypt passwords, Postgres-backed sessions, tenant scope. |
 | `backend/secrets.js` | Encrypts the marketplace credentials sellers connect. |
+| `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
+| `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
+| `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
 | `backend/notes.js` | The Secretary's book. Internal only — nothing here is sent. |
 | `backend/memory.js` | The office server: what each desk remembers between runs. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`. |

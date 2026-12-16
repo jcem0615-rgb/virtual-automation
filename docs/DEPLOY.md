@@ -40,11 +40,22 @@ book, the server and what the desks remember, the inbox, orders, live
 sessions, the subscription card, and the approval queue — approving,
 rejecting, pausing.
 
-**Does not:** any desk drafting anything by itself. That needs **n8n** (to run
-the workflows) and **Ollama** (to write the drafts). Ollama in particular wants
-several GB of RAM to run `llama3.1` at a usable speed, which a small instance
-does not have. Deploy only the backend and you have a real, signed-in, quiet
-office.
+**Also does, with one variable:** a desk drafting, and an approved draft going
+out. Point `MODEL_BASE_URL` at any endpoint that serves
+`/v1/chat/completions` — a hosted provider, or an Ollama on a machine you
+already own — and `backend/desks.js` runs the same claim-prompt-model-file loop
+the workflows run, in this process. Approving then sends from this process too
+(`backend/senders.js`): Messenger and Instagram DMs, Facebook and Instagram
+posts, and email if `EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM` are set.
+A workflow still wins wherever its `N8N_*_WEBHOOK_URL` is set, so this is the
+floor, not a ceiling.
+
+**Does not:** Shopee, Lazada and TikTok Shop — chat, listings and the order
+sweep. Those need **n8n** to run the workflows, because their APIs want signed
+requests. Nor the scheduled rounds: nothing on a serverless host schedules
+anything, so the daily record and the marketing round need a cron somewhere
+else. Running `llama3.1` locally rather than against a hosted endpoint wants
+several GB of RAM, which a small instance does not have.
 
 ## Deploying the backend
 

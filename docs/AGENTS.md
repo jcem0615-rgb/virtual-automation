@@ -100,8 +100,13 @@ tunnel address, then redeploy:
 | `N8N_LIVE_WEBHOOK_URL` | `<tunnel>/webhook/live-sync` |
 | `N8N_MARKETING_WEBHOOK_URL` | `<tunnel>/webhook/marketing-post` |
 
-Unset, the backend does not pretend: an approval that has nowhere to go is
-recorded as such rather than looking sent.
+Unset, the backend does not pretend. Three of these — dispatch, post sync and
+chat — fall through to the senders in the backend's own process, which cover
+Messenger, Instagram, Facebook pages and email but not the three marketplaces.
+The other four have nothing behind them, so an approval under one of those is
+recorded as having nowhere to go rather than looking sent. Either way a
+workflow wins wherever its variable is set, so setting these is what puts your
+own n8n back in charge.
 
 ## 7 — Prove the loop
 

@@ -32,6 +32,7 @@ import { registerNotes } from './notes.js';
 import { registerMemory, readMemory, rememberRejection } from './memory.js';
 import { registerSetup } from './setup.js';
 import { runDesk, modelConfigured, describeModel } from './desks.js';
+import { sendApproval, describeSenders } from './senders.js';
 import { registerLive } from './live.js';
 import {
   COOKIE_NAME, readCookie, resolveSession, requireUser, scopeFor,
@@ -872,13 +873,20 @@ async function dispatchApproval(approval) {
   const handler = handlerFor(payload);
   const target = handler?.webhook?.() ?? N8N_DISPATCH_WEBHOOK_URL;
   const extra = handler?.enrich ? await handler.enrich(payload) : {};
-  const dispatch = await callWebhook(target, {
-    approval_id: approval.id,
-    business_id: approval.business_id,
-    agent_id: approval.agent_id,
-    payload,
-    ...extra,
-  }, handler?.label ?? 'dispatch');
+
+  // A workflow wins wherever one is configured. A seller who has customised
+  // workflow_approval_dispatch.json must keep getting it, and the senders in
+  // here are the default for a deployment that has nowhere to run n8n — not
+  // a replacement for one that does.
+  const dispatch = target
+    ? await callWebhook(target, {
+      approval_id: approval.id,
+      business_id: approval.business_id,
+      agent_id: approval.agent_id,
+      payload,
+      ...extra,
+    }, handler?.label ?? 'dispatch')
+    : await sendInProcess(approval, payload, extra);
 
   // Nothing took the job, so the platforms are not going to change. Clear
   // whatever was showing as on its way, or it reads as sent forever.
@@ -887,6 +895,34 @@ async function dispatchApproval(approval) {
       .catch((err) => console.error(`[${payload.type}] rollback failed:`, err.message));
   }
   return dispatch;
+}
+
+/**
+ * Hand an approved row to the senders in senders.js. They are given only the
+ * reads and the two report-backs, so a sender cannot reach past what the
+ * routes themselves would have done.
+ *
+ * Shaped like callWebhook()'s answer, because the caller cannot care which
+ * of the two sent it — including `onDispatchFailed`, which still puts the
+ * rows back when nothing could be sent at all.
+ */
+async function sendInProcess(approval, payload, extra) {
+  try {
+    const out = await sendApproval({
+      recordSentMessage: outbound.recordSentMessage,
+      recordPostTarget,
+      credentialsFor: credentialsForAccount,
+      accountFor: readAccountRow,
+    }, { approval, payload, extra });
+    const failures = (out.results ?? []).filter((r) => r.error);
+    if (failures.length) {
+      console.warn(`[send] ${payload.type}:`, failures.map((f) => f.error).join(' | '));
+    }
+    return { ok: out.ok, status: out.ok ? 200 : 502, body: out, in_process: true };
+  } catch (err) {
+    console.error(`[send] ${payload.type} threw:`, err.message);
+    return { ok: false, status: 500, error: err.message, in_process: true };
+  }
 }
 
 // APPROVE_TASK — a single guarded UPDATE is the whole race protection: two
@@ -3400,6 +3436,54 @@ app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
   res.json({ ok: true, product: await readProduct(productId) });
 }));
 
+/**
+ * Write down what one platform did with one copy of a post. Shared by the
+ * route n8n reports to and by the in-process sender, so a copy's state can
+ * only ever be set one way. The account is what a result belongs to: two
+ * pages on one platform are two rows, not one overwriting the other.
+ */
+async function recordPostTarget({ postId, accountId, state, externalId = null, error = null }) {
+  await tx(async (client) => {
+    await client.query(
+      `UPDATE social_post_targets
+          SET state = $3,
+              external_id = COALESCE($4, external_id),
+              last_synced_at = now(),
+              last_error = $5
+        WHERE post_id = $1 AND account_id = $2`,
+      [postId, accountId, state, externalId, error],
+    );
+    // Once nothing is still pending, the post itself is settled again.
+    await client.query(
+      `UPDATE social_posts SET status = 'PUBLISHED'
+        WHERE id = $1 AND NOT EXISTS (
+          SELECT 1 FROM social_post_targets
+           WHERE post_id = $1 AND state IN ('UPDATE_PENDING', 'PUBLISH_PENDING'))`,
+      [postId]);
+  });
+}
+
+/**
+ * The keys of one connected account, for a sender that is about to act as
+ * it. The same rule as the token-gated route: never `$env`, and the read is
+ * written to the log every time.
+ */
+async function credentialsForAccount(accountId) {
+  if (!accountId) throw new HttpError(400, 'no account to send as');
+  const account = await readAccountRow(accountId);
+  if (!account) throw new HttpError(404, 'account not found');
+  if (!account.sync_enabled) {
+    throw new HttpError(423, `sync is paused for ${account.label}`);
+  }
+  await tx((client) => logAction(client, {
+    businessId: account.business_id,
+    action: 'ACCOUNT_CREDENTIALS_READ',
+    actor: 'sender',
+    detail: { platform: account.platform, label: account.label },
+  }));
+  return decryptCredentials(account.credentials);
+}
+
 /** n8n reports back what happened to one platform copy. */
 app.post('/api/internal/posts/:id/targets', wrap(async (req, res) => {
   const postId = assertUuid(req.params.id, 'post_id');
@@ -3433,24 +3517,11 @@ app.post('/api/internal/posts/:id/targets', wrap(async (req, res) => {
     target = here[0];
   }
 
+  await recordPostTarget({
+    postId, accountId: target.account_id, state,
+    externalId: externalId ?? null, error: error ?? null,
+  });
   await tx(async (client) => {
-    await client.query(
-      `UPDATE social_post_targets
-          SET state = $3,
-              external_id = COALESCE($4, external_id),
-              last_synced_at = now(),
-              last_error = $5
-        WHERE post_id = $1 AND account_id = $2`,
-      [postId, target.account_id, state, externalId ?? null, error ?? null],
-    );
-    // Once nothing is still pending, the post itself is settled again.
-    await client.query(
-      `UPDATE social_posts SET status = 'PUBLISHED'
-        WHERE id = $1 AND NOT EXISTS (
-          SELECT 1 FROM social_post_targets
-           WHERE post_id = $1 AND state IN ('UPDATE_PENDING', 'PUBLISH_PENDING'))`,
-      [postId],
-    );
     await logAction(client, {
       businessId: post.business_id,
       agentId: post.agent_id,
@@ -3509,10 +3580,18 @@ app.post('/api/internal/agents/:id/release', wrap(async (req, res) => {
 // in live.js. Both are handed the same helpers this file uses, so there is
 // one tenant filter, one logger, one gate — not three copies of each.
 
+/**
+ * Where a module hangs the one function another module needs from it —
+ * commerce.js owns writing a sent message down, and the sender in
+ * senders.js has to use that exact one rather than a second copy.
+ */
+const outbound = {};
+
 /** What desks.js is allowed to do: claim, file, release. Nothing else. */
 const deskContext = (business = null) => ({ claimDesk, fileDraft, releaseDesk, business });
 
 const moduleContext = {
+  outbound,
   q, tx, wrap, HttpError, assertUuid, businessClause, scopeFor, requireOwner,
   assertInScope, logAction, settleAgent, deskFor, requireUser,
   registerApprovalType, internalGate, callWebhook, dispatchApproval,

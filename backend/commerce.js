@@ -1063,13 +1063,15 @@ export function registerCommerce(app, ctx) {
   // written. Whether a person or the desk moved that approval is read off the
   // row rather than taken from the caller — a workflow does not get to say a
   // reply was reviewed.
-  app.post('/api/internal/conversations/:id/messages', wrap(async (req, res) => {
-    const conversationId = assertUuid(req.params.id, 'conversation_id');
-    const body = req.body ?? {};
-    const approvalId = assertUuid(body.approval_id, 'approval_id');
-    const text = String(body.body ?? '').trim();
-    if (!text) throw new HttpError(400, 'a sent message needs a body');
-
+  /**
+   * Write down that a reply went out — or did not. The one place an OUT
+   * message is created, whether n8n sent it or the in-process sender did,
+   * so `sent_automatically` and the run `max_in_a_row` counts cannot drift
+   * between the two.
+   */
+  async function recordSentMessage({ conversationId, approvalId, body: text,
+                                     externalId = null, failed = null, sentAt = null,
+                                     actor = 'n8n' }) {
     const { rows: checked } = await q(
       `SELECT c.id, c.business_id, a.status AS approval_status,
               a.resolved_by, a.resolved_by_user_id
@@ -1083,9 +1085,7 @@ export function registerCommerce(app, ctx) {
       throw new HttpError(409, 'that reply was not approved', { status: row.approval_status });
     }
 
-    const sent = body.failed
-      ? null
-      : (body.sent_at ? new Date(body.sent_at) : new Date());
+    const sent = failed ? null : (sentAt ? new Date(sentAt) : new Date());
 
     await tx(async (client) => {
       // `auto` on the approval and no user behind it is the desk having sent
@@ -1098,23 +1098,42 @@ export function registerCommerce(app, ctx) {
             sent_at, sent_automatically)
          VALUES ($1, $2, 'OUT', $3, $4, $5, $6, $7)`,
         [conversationId, row.business_id, text.slice(0, 8000), approvalId,
-         body.external_id ?? null, sent, byItself]);
+         externalId, sent, byItself]);
       await client.query(
         `UPDATE conversations SET status = $2, last_message_at = now() WHERE id = $1`,
-        [conversationId, body.failed ? 'OPEN' : 'ANSWERED']);
+        [conversationId, failed ? 'OPEN' : 'ANSWERED']);
       // PAUSED always wins, so the desk is only let go if it is not paused.
       await client.query(
         `UPDATE agents SET status = 'IDLE', last_message = $2
           WHERE business_id = $1 AND department = 'CRM' AND status <> 'PAUSED'`,
-        [row.business_id, body.failed ? 'Reply could not be sent' : 'Reply sent']);
+        [row.business_id, failed ? 'Reply could not be sent' : 'Reply sent']);
       await logAction(client, {
         businessId: row.business_id,
         approvalId,
-        action: body.failed ? 'MESSAGE_SEND_FAILED' : 'MESSAGE_SENT',
-        actor: 'n8n',
-        detail: { conversation_id: conversationId, error: body.error ?? null,
-          auto: byItself },
+        action: failed ? 'MESSAGE_SEND_FAILED' : 'MESSAGE_SENT',
+        actor,
+        detail: { conversation_id: conversationId, error: failed ?? null, auto: byItself },
       });
+    });
+  }
+  // What dispatchApproval() hands the in-process sender. Same function, and
+  // the log says which of the two actually put the message on the wire.
+  if (ctx.outbound) {
+    ctx.outbound.recordSentMessage = (args) => recordSentMessage({ ...args, actor: 'sender' });
+  }
+
+  app.post('/api/internal/conversations/:id/messages', wrap(async (req, res) => {
+    const conversationId = assertUuid(req.params.id, 'conversation_id');
+    const body = req.body ?? {};
+    const approvalId = assertUuid(body.approval_id, 'approval_id');
+    const text = String(body.body ?? '').trim();
+    if (!text) throw new HttpError(400, 'a sent message needs a body');
+
+    await recordSentMessage({
+      conversationId, approvalId, body: text,
+      externalId: body.external_id ?? null,
+      failed: body.failed ? (body.error ?? 'the sender reported a failure') : null,
+      sentAt: body.sent_at ?? null,
     });
 
     res.json({ ok: true });
