@@ -687,8 +687,11 @@ Two things a seller should know the difference between. **Delete** removes the
 listing from the marketplace for good. **Hide** (the Hide button on a product,
 `POST /api/products/:id/hide`) keeps the listing and its reviews and just stops
 buyers seeing it — right for something out of stock for a fortnight. *Show
-again* puts it back in one call on Shopee and TikTok Shop; Lazada publishes no
-endpoint for that, so there it says so and you un-hide from Seller Centre.
+again* puts it back. Two caveats worth knowing: on TikTok and Lazada a shown
+product goes back through the platform's own review before buyers see it, so
+the dashboard is briefly ahead of the shop; and Lazada publishes no "activate"
+endpoint, so showing there goes through a product update instead — the
+best-supported route available, but the first thing to doubt if it fails.
 
 One thing to know before trusting the marketplaces. The Shopee, Lazada and
 TikTok signers are the ones the workflows already use, checked against each

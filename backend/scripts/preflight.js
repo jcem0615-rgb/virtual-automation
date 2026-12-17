@@ -207,8 +207,8 @@ const covered = {
   N8N_PRODUCT_SYNC_WEBHOOK_URL: ['an approved listing reaches its shops',
     'Shopee, Lazada and TikTok Shop listings are created, edited, hidden and '
     + 'taken down from this process instead. A delist deletes the listing and '
-    + 'hiding keeps it; showing a hidden one again works everywhere but '
-    + 'Lazada, which publishes no endpoint for it.'],
+    + 'hiding keeps it, on all three; a shown product goes back through review '
+    + 'on TikTok and Lazada before buyers see it.'],
 };
 for (const [name, [works, instead]] of Object.entries(covered)) {
   if (url(name)) good(`${name} is set — ${works}`);

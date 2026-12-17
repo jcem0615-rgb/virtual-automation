@@ -238,6 +238,10 @@ export function signLazada({ path, params, appSecret }) {
   return createHmac('sha256', String(appSecret)).update(base).digest('hex').toUpperCase();
 }
 
+/** Lazada takes its products as XML, so anything interpolated is escaped. */
+const xmlEscape = (value) => String(value)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
 /**
  * Where this seller's Lazada shop actually is. Exported so a test can hold
  * the mapping, because a correctly signed call to the wrong country is still
@@ -415,8 +419,7 @@ async function sendShopeeListing({ credentials, product, listing }) {
 async function sendLazadaListing({ credentials, account, product, listing }) {
   const p = listingFields(product, 'lazada');
   const creating = !listing.external_id;
-  const esc = (value) => String(value)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = xmlEscape;
 
   const images = p.images.map((url) => `<Image>${esc(url)}</Image>`).join('');
   const attributes = Object.entries(p.meta.attributes ?? {})
@@ -669,24 +672,49 @@ async function setTikTokListingHidden({ credentials, listing, hidden }) {
 }
 
 /**
- * Hide this product's listing in one Lazada shop. Showing it again is the
- * half Lazada does not publish: `/product/deactivate` exists and is used
- * here, and there is no documented `/product/activate` to match it — the
- * historical way back was a `/product/update` carrying the product's status,
- * which is not a field this code has ever had confirmed. So a show on Lazada
- * refuses by name rather than sending a guess, and says where to do it
- * instead.
+ * Hide or show this product's listing in one Lazada shop. The two directions
+ * use different endpoints, which is Lazada's doing rather than ours.
  *
- * Note the parameter name: this endpoint takes `apiRequestBody`, not the
- * `payload` that `/product/create` and `/product/update` take. Signing the
- * wrong name produces a signature Lazada will not reproduce.
+ * **Hiding** is `/product/deactivate` — purpose-built, and it skips the
+ * quality check. Note its parameter name: `apiRequestBody`, not the `payload`
+ * that `/product/create` and `/product/update` take. The signature covers
+ * whichever name is sent, so the wrong one fails as a signature error.
+ *
+ * **Showing** has no endpoint of its own: Lazada publishes no
+ * `/product/activate`, and deactivate is one-way. The way back is the older
+ * one it was built to simplify — `/product/update` carrying a SKU whose
+ * `Status` is `active`. Four things line that up: Lazada's own announcement
+ * of deactivate says sellers previously used UpdateProduct to activate and
+ * deactivate and that the new endpoint skips the QC check; `/product/update`
+ * documents a response `item_status` of Active, InActive or Pending QC;
+ * `/products/get` returns per-SKU `Status: active` and filters on `inactive`;
+ * and a production multichannel integration implements exactly this XML to
+ * toggle a listing on and off. None of that is a request-side field list from
+ * Lazada, which is behind a sign-in, so this is the least-guessed thing
+ * available rather than a confirmed one.
+ *
+ * The asymmetry has a consequence worth knowing: going back through
+ * `/product/update` means the quality check, so the product can land in
+ * `Pending QC` rather than visible straight away — the same shape as TikTok's
+ * activate.
  */
-async function setLazadaListingHidden({ credentials, account, listing, hidden }) {
+async function setLazadaListingHidden({ credentials, account, product, listing, hidden }) {
   if (!hidden) {
-    throw new SendFailed(
-      'Lazada publishes no endpoint to show a hidden listing again — only '
-      + '/product/deactivate to hide one. Put it back from Seller Centre, or '
-      + 'take the listing down here and list it again.');
+    if (!product?.sku) {
+      throw new SendFailed('this product has no seller sku, so Lazada has nothing to key the change on');
+    }
+    await callLazada({
+      credentials,
+      account,
+      path: '/product/update',
+      params: {
+        payload: '<?xml version="1.0" encoding="UTF-8"?>'
+          + `<Request><Product><Skus><Sku><SellerSku>${xmlEscape(product.sku)}</SellerSku>`
+          + '<Status>active</Status></Sku></Skus></Product></Request>',
+      },
+      what: 'Lazada (showing the listing)',
+    });
+    return { external_id: listing.external_id ? String(listing.external_id) : null };
   }
   if (!listing.external_id) {
     throw new SendFailed('this shop has no Lazada item id for the product, so there is nothing to hide');
@@ -797,7 +825,7 @@ export function describeSenders() {
     'Shopee chat and listings', 'Lazada chat and listings',
     'TikTok Shop chat and listings', 'TikTok posts', email]
     .filter(Boolean).join(', ')
-    + '; a delist removes the listing, hiding keeps it (showing again: not Lazada)';
+    + '; a delist removes the listing, hiding keeps it, on all three';
 }
 
 /**

@@ -578,15 +578,27 @@ the realtime path depends on triggers.
   `UPDATE_PENDING` row to `LISTED`. That is right for an edit and wrong here: a
   rejected *show* would otherwise claim a listing is visible while it is still
   hidden. There is a test for each direction of that no.
-- **Lazada can hide but not un-hide.** `/product/deactivate` is published and is
-  what `setLazadaListingHidden()` calls; there is no `/product/activate`, and
-  the historical way back was a `/product/update` carrying a status field this
-  code has never had confirmed. So a *show* on Lazada refuses by name and says
-  to use Seller Centre or re-list, rather than sending a guess. Note also that
-  deactivate takes **`apiRequestBody`**, not the `payload` that
-  `/product/create` and `/product/update` take — the signature covers whichever
-  name is sent, so getting it wrong fails as a signature error rather than a
-  parameter one.
+- **On Lazada, hiding and showing are two different endpoints.** Lazada
+  publishes `/product/deactivate` and no `/product/activate`, so the two
+  directions cannot be symmetrical. Hiding is `/product/deactivate`, which is
+  purpose-built and skips the quality check; it takes **`apiRequestBody`**, not
+  the `payload` that `/product/create` and `/product/update` take, and since
+  the signature covers whichever name is sent, the wrong one fails as a
+  signature error rather than a parameter one. Showing goes back through the
+  older mechanism deactivate was built to simplify: `/product/update` carrying
+  a SKU whose `Status` is `active`, keyed on the **SellerSku** rather than the
+  ItemId. Four things line that up — Lazada's announcement of deactivate says
+  sellers previously used UpdateProduct for both directions and that the new
+  endpoint skips QC; `/product/update` documents a response `item_status` of
+  Active, InActive or Pending QC; `/products/get` returns per-SKU
+  `Status: active` and filters on `inactive`; and a production multichannel
+  integration toggles a listing with exactly this XML. What is *not* available
+  is a request-side field list from Lazada, which sits behind a sign-in — so
+  this is the least-guessed option rather than a confirmed one, and it is the
+  first thing to doubt if a show starts failing.
+  The asymmetry has a consequence: going back through `/product/update` means
+  the quality check, so the product can land in `Pending QC` rather than
+  visible straight away — the same shape as TikTok's activate.
 - **Lazada is one API per country.** `platform_accounts.region` picks the host
   (`LAZADA_HOSTS`, defaulting to `ph`), and a correctly signed call to the
   wrong country's host is still refused, so this is not cosmetic. A shop's
@@ -862,13 +874,16 @@ deployment change; it is faster than finding out from a customer.
   workflow has always sent. Lazada's IM templates are per seller, so a shop whose
   template 1 is not a plain text message would need that number to come from the account
   rather than a constant.
-- Showing a hidden listing again works on Shopee and TikTok Shop and not on Lazada, which
-  publishes no endpoint for it — see the rule above. A seller on Lazada hides from here
-  and un-hides from Seller Centre.
-- TikTok puts an activated product back through its own audit: `products/activate` moves
-  it to `Pending`, and it is only visible once that passes. The row reads `LISTED` as soon
-  as TikTok accepts the request, so for a short while the dashboard is ahead of the shop.
-  TikTok has a product-status webhook that would close that gap; nothing consumes it.
+- Showing a hidden listing again is the least-confirmed call in here. Shopee and TikTok
+  Shop both publish an endpoint for it; Lazada does not, so it goes back through
+  `/product/update` with a SKU status — see the rule above for why that is the right
+  guess and what would disprove it.
+- Two of the three put a shown product back through review rather than straight back on
+  sale: TikTok's `products/activate` moves it to `Pending`, and Lazada's update route runs
+  the quality check. The row reads `LISTED` as soon as the platform accepts the request, so
+  for a while the dashboard is ahead of the shop. TikTok has a product-status webhook that
+  would close its half of that gap; nothing consumes it, and Lazada would need a poll of
+  `/product/item/get`.
 - The TikTok listing senders still use `/product/202309/products` for create and edit,
   and TikTok has since published `PUT /product/202509/products/{id}` and
   `POST /product/202509/products/{id}/partial_edit`. 202309 is what the shipped workflow
