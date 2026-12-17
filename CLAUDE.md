@@ -477,8 +477,8 @@ the realtime path depends on triggers.
   line included; never `$env`, never a deployment-wide page. **A sender that
   cannot do the job says so**, as a `FAILED` row with words a person can act
   on. **Which copy a result belongs to comes from the item that went in** —
-  `sendPost()` walks the targets that were `PUBLISH_PENDING`/`UPDATE_PENDING`
-  when it started, so two pages on one platform are two results.
+  `sendPost()` and `sendListings()` walk the copies that were pending when
+  they started, so two pages on one platform are two results.
   What is here: every channel this app has. Messenger and Instagram DMs,
   Facebook posts (`/photos` with a picture, `/feed` without), Instagram posts
   (container then publish, and a container the platform refused is never
@@ -491,6 +491,33 @@ the realtime path depends on triggers.
   and `recordSentMessage`, which are the same functions the routes n8n
   reports to call, so a copy's state can still only be set one way — the
   delete-after-delist decision included.
+- **A pending state is not the same as "this approval's".** `approvalCovers()`
+  filters every send down to the copies the approval actually named —
+  `targets` on a post, `account_ids` on a listing, `listings` on a hide —
+  falling back to `platforms`, and only then to everything pending, which is
+  the order `One Item Per Account` uses in the sync workflows. Two approvals
+  can be in flight against one post or one product at once: hide this shop
+  while an edit waits on that one. Selecting on `PUBLISH_PENDING` /
+  `UPDATE_PENDING` alone would apply the first approval's verb to the second
+  approval's copies, and then leave the second with nothing pending so its
+  work never happened at all.
+- **An edit is the copy's own id, and `external_id` is what says so.** Whether
+  a send creates or edits comes from the copy already having the platform's
+  id, not from its pending state — the same test the workflows make. Facebook
+  is the one platform here that can change a post after it is up, and
+  `sendFacebookPost()` writes to `${GRAPH}/{post_id}`; posting to the page
+  again would leave the original with the old words, put a second copy beside
+  it, and overwrite the only handle we had on the first. Instagram and TikTok
+  cannot edit at all and say so before a request is made. Going by the state
+  instead would also re-publish a copy that went out but failed on its way
+  back to us, leaving two of it live.
+- **The words that go out are the ones on the approval.** `sendPost()` sends
+  `payload.draft`, not `social_posts.body`. An edit to a live post files the
+  new text on the approval and deliberately leaves the row alone until the
+  platforms have taken it, so a sender reading the row would send the caption
+  the seller just changed away from — the platform would answer 200 and
+  nothing would visibly change. The sync workflow sends `payload.draft` for
+  exactly this reason.
 - **The three marketplace signers are copied, pinned and still unproven, and
   all three of those matter.** `signShopee()`, `signLazada()` and
   `signTikTok()` are not invented in `senders.js`: they are the signers the

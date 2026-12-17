@@ -110,6 +110,33 @@ const missing = (platform, field) => new SendFailed(
 
 // ------------------------------------------------------------------ Meta
 
+/**
+ * Which copies this approval is for.
+ *
+ * A pending state alone is not the answer. Two approvals can be in flight
+ * against one post or one product at the same time — hide this shop, edit
+ * that one — and each names its own copies: `targets` on a post,
+ * `account_ids` on a listing, `listings` on a hide. Acting on every pending
+ * row instead would apply one approval's verb to the other's copies, and
+ * leave the second approval with nothing pending to do.
+ *
+ * This is what `One Item Per Account` does in the sync workflows, including
+ * the fall back to `platforms` for rows filed before copies were named, and
+ * then to everything pending for rows that named neither.
+ */
+function approvalCovers(payload) {
+  const named = new Set([
+    ...(payload?.targets ?? []).map((t) => t.account_id),
+    ...(payload?.account_ids ?? []),
+    ...(payload?.listings ?? []).map((l) => l.account_id),
+  ].filter(Boolean));
+  if (named.size) return (row) => named.has(row.account_id);
+
+  const platforms = Array.isArray(payload?.platforms) ? payload.platforms : [];
+  if (platforms.length) return (row) => platforms.includes(row.platform);
+  return () => true;
+}
+
 /** A reply in a Messenger or Instagram thread, as the page that owns it. */
 async function sendMetaDirectMessage({ credentials, conversation, text }) {
   const token = credentials?.page_access_token ?? credentials?.access_token;
@@ -138,13 +165,27 @@ async function sendMetaDirectMessage({ credentials, conversation, text }) {
  * an upload has to be a full address rather than /uploads/x.jpg. Without
  * one it goes to /feed.
  */
-async function sendFacebookPost({ credentials, account, post }) {
+async function sendFacebookPost({ credentials, account, post, target }) {
   const token = credentials?.page_access_token ?? credentials?.access_token;
   if (!token) throw missing('Facebook', 'page access token');
+  const caption = [post.title, post.body].filter(Boolean).join('\n\n');
+
+  // Facebook is the one platform here that can change a post after it is
+  // up, and an edit is the post's own id — not another write to the page.
+  // Posting to the page again would leave the original where it was with
+  // the old words and put a second copy beside it, and the id this returns
+  // would then overwrite the only handle we had on the first one.
+  if (target?.external_id) {
+    await call(`${GRAPH}/${target.external_id}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: caption, access_token: token }),
+    }, 'Facebook (editing the post)');
+    return { external_id: String(target.external_id) };
+  }
+
   const pageId = credentials?.page_id ?? account?.external_id;
   if (!pageId) throw missing('Facebook', 'page id');
-
-  const caption = [post.title, post.body].filter(Boolean).join('\n\n');
   const url = post.media_url
     ? `${GRAPH}/${pageId}/photos`
     : `${GRAPH}/${pageId}/feed`;
@@ -849,7 +890,7 @@ export async function sendApproval(ctx, { approval, payload, extra = {} }) {
     const action = kind === 'product_delist' ? 'delist'
       : kind === 'product_hide' ? (payload.hidden === false ? 'show' : 'hide')
         : 'list';
-    return sendListings(ctx, { product: extra.product, action });
+    return sendListings(ctx, { payload, product: extra.product, action });
   }
   // sales_reply and anything a desk was simply asked to write.
   return sendDirect(ctx, { approval, payload });
@@ -910,13 +951,26 @@ async function sendPost(ctx, { payload, post }) {
   if (!post) return { ok: false, results: [{ error: 'that post is gone' }] };
   // The targets that went in are what the results belong to — never what
   // comes back. Two pages on one platform are two results.
+  const covers = approvalCovers(payload);
   const pending = (post.targets ?? []).filter(
-    (t) => t.state === 'PUBLISH_PENDING' || t.state === 'UPDATE_PENDING');
+    (t) => (t.state === 'PUBLISH_PENDING' || t.state === 'UPDATE_PENDING') && covers(t));
   if (!pending.length) return { ok: true, results: [] };
+
+  // The words that were approved are the ones on the approval, not the ones
+  // on the row. An edit to a live post files the new text as `draft` and
+  // deliberately leaves `social_posts.body` alone until the platforms have
+  // taken it, so a sender reading the row would send the caption the seller
+  // just changed away from — the request succeeds and nothing visibly
+  // happens. The sync workflow sends `payload.draft` for the same reason.
+  const approved = { ...post, body: payload?.draft ?? post.body };
 
   const results = [];
   for (const target of pending) {
-    const editing = target.state === 'UPDATE_PENDING';
+    // An id means the platform already holds this copy, so this is an edit —
+    // the same test the workflow makes. Going by the pending state instead
+    // would re-publish a copy that failed on its way back to us and leave
+    // two of it out there.
+    const editing = Boolean(target.external_id);
     try {
       if (editing && (target.platform === 'instagram' || target.platform === 'tiktok')) {
         throw new SendFailed(`${target.platform} cannot edit a post once it is published`);
@@ -939,7 +993,7 @@ async function sendPost(ctx, { payload, post }) {
 
       const credentials = await ctx.credentialsFor(target.account_id);
       const account = await ctx.accountFor(target.account_id);
-      const out = await send({ credentials, account, post });
+      const out = await send({ credentials, account, post: approved, target });
 
       await ctx.recordPostTarget({
         postId: post.id,
@@ -975,10 +1029,11 @@ async function sendPost(ctx, { payload, post }) {
  * a product published to a second shop later still creates there while
  * updating where it is already live.
  */
-async function sendListings(ctx, { product, action }) {
+async function sendListings(ctx, { payload, product, action }) {
   if (!product) return { ok: false, results: [{ error: 'that product is gone' }] };
+  const covers = approvalCovers(payload);
   const pending = (product.listings ?? []).filter(
-    (l) => l.state === 'PUBLISH_PENDING' || l.state === 'UPDATE_PENDING');
+    (l) => (l.state === 'PUBLISH_PENDING' || l.state === 'UPDATE_PENDING') && covers(l));
   if (!pending.length) return { ok: true, results: [] };
 
   const delisting = action === 'delist';
