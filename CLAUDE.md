@@ -484,7 +484,8 @@ the realtime path depends on triggers.
   (container then publish, and a container the platform refused is never
   published blind), email through a provider that takes one POST, all three
   marketplaces — Shopee, Lazada and TikTok Shop — for buyer chat and for
-  listings, and TikTok posts. Nothing is left to a workflow any more.
+  listings, TikTok posts, and hiding a listing or showing it again. Nothing is
+  left to a workflow any more.
   `senders.js` touches no table: it is handed
   `credentialsFor`, `accountFor`, `recordPostTarget`, `recordProductListing`
   and `recordSentMessage`, which are the same functions the routes n8n
@@ -549,18 +550,43 @@ the realtime path depends on triggers.
   `callTikTokShop()` checks `data.errors` as well as the outer code, or a
   delist of a product the shop may not touch would read as removed while the
   listing stayed up.
-- **A delist deletes; it does not hide.** Each marketplace has two calls here
-  and they are not interchangeable. Shopee's `unlist_item` takes an `item_list`
-  of `{item_id, unlist}` and only hides; `delete_item` takes one `item_id` and
-  is documented as *permanently delete*. TikTok Shop's
-  `POST /product/202309/products/deactivate` hides, while
-  `DELETE /product/202309/products` with `{product_ids}` deletes. Lazada's
-  `/product/remove` deletes. This app's `product_delist` means the shop stops
-  carrying the product — the local row goes once every shop confirms — so the
-  removing call is the matching one on all three, and the tests assert the
-  hiding call was *not* the one used. If a "hide it for now" action is ever
-  wanted, those three are what it would use; do not quietly swap one for the
-  other, because the difference is whether a seller's listing still exists.
+- **A delist deletes, hiding hides, and they are different actions.** Each
+  marketplace has both calls and they are not interchangeable. Shopee's
+  `unlist_item` takes an `item_list` of `{item_id, unlist}` and only hides;
+  `delete_item` takes one `item_id` and is documented as *permanently delete*.
+  TikTok Shop's `POST /product/202309/products/deactivate` hides and
+  `.../activate` puts it back, while `DELETE /product/202309/products` with
+  `{product_ids}` deletes. Lazada's `/product/deactivate` hides and
+  `/product/remove` deletes. `product_delist` uses the removing call on all
+  three and `product_hide` the hiding one, and the tests assert each did *not*
+  reach for the other — the difference is whether a seller's listing still
+  exists, with its reviews and its history.
+- **`HIDDEN` is a state of its own, because a hidden listing still exists.**
+  Not `NOT_LISTED`: the marketplace still holds the listing and its
+  `external_id`, so the product can come back in one call instead of a fresh
+  listing that starts from nothing. Three things follow and all are
+  load-bearing. A hidden copy **blocks deleting the product** the way a live
+  one does, or the local row would go while a listing stayed out there with
+  nothing behind it. A delist **takes hidden copies down too**, for the same
+  reason. And `products.status` reads `DRAFT` while every copy is hidden,
+  because the product is genuinely not buyable anywhere.
+- **Hide and show put each row back where it was, not where a default would
+  guess.** Both directions are one kind, `product_hide`, with `hidden` saying
+  which way, and the approval carries `listings: [{account_id, was}]` — the
+  state each row actually held when it went in. `hideRollback()` restores from
+  that rather than using the shared `productRollback()`, which sends every
+  `UPDATE_PENDING` row to `LISTED`. That is right for an edit and wrong here: a
+  rejected *show* would otherwise claim a listing is visible while it is still
+  hidden. There is a test for each direction of that no.
+- **Lazada can hide but not un-hide.** `/product/deactivate` is published and is
+  what `setLazadaListingHidden()` calls; there is no `/product/activate`, and
+  the historical way back was a `/product/update` carrying a status field this
+  code has never had confirmed. So a *show* on Lazada refuses by name and says
+  to use Seller Centre or re-list, rather than sending a guess. Note also that
+  deactivate takes **`apiRequestBody`**, not the `payload` that
+  `/product/create` and `/product/update` take — the signature covers whichever
+  name is sent, so getting it wrong fails as a signature error rather than a
+  parameter one.
 - **Lazada is one API per country.** `platform_accounts.region` picks the host
   (`LAZADA_HOSTS`, defaulting to `ph`), and a correctly signed call to the
   wrong country's host is still refused, so this is not cosmetic. A shop's
@@ -836,6 +862,13 @@ deployment change; it is faster than finding out from a customer.
   workflow has always sent. Lazada's IM templates are per seller, so a shop whose
   template 1 is not a plain text message would need that number to come from the account
   rather than a constant.
+- Showing a hidden listing again works on Shopee and TikTok Shop and not on Lazada, which
+  publishes no endpoint for it — see the rule above. A seller on Lazada hides from here
+  and un-hides from Seller Centre.
+- TikTok puts an activated product back through its own audit: `products/activate` moves
+  it to `Pending`, and it is only visible once that passes. The row reads `LISTED` as soon
+  as TikTok accepts the request, so for a short while the dashboard is ahead of the shop.
+  TikTok has a product-status webhook that would close that gap; nothing consumes it.
 - The TikTok listing senders still use `/product/202309/products` for create and edit,
   and TikTok has since published `PUT /product/202509/products/{id}` and
   `POST /product/202509/products/{id}/partial_edit`. 202309 is what the shipped workflow

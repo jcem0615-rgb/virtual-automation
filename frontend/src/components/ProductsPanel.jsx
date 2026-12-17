@@ -16,6 +16,8 @@ const STATE_STYLE = {
   LISTED: 'border-emerald-900 bg-emerald-950 text-emerald-300',
   PUBLISH_PENDING: 'border-amber-900 bg-amber-950 text-amber-300',
   UPDATE_PENDING: 'border-amber-900 bg-amber-950 text-amber-300',
+  // Hidden is not an error and not gone: the listing is still the shop's.
+  HIDDEN: 'border-slate-600 bg-slate-800 text-slate-300',
   FAILED: 'border-red-900 bg-red-950 text-red-300',
   NOT_LISTED: 'border-slate-700 bg-slate-800 text-slate-400',
 };
@@ -23,6 +25,7 @@ const STATE_STYLE = {
 const STATE_SUFFIX = {
   PUBLISH_PENDING: ' · sending',
   UPDATE_PENDING: ' · updating',
+  HIDDEN: ' · hidden',
   FAILED: ' · failed',
   NOT_LISTED: ' · not listed',
 };
@@ -165,6 +168,28 @@ export default function ProductsPanel({ businessId, isOwner, onSignedOut }) {
         ? `Saved here. ${product.listings.filter((l) => l.state !== 'NOT_LISTED').length} `
           + 'shop(s) get the new figures once it is approved.'
         : 'Saved. It is not listed anywhere yet, so nothing had to be told.');
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Hide or show. The server decides which listings go in — live ones for a
+  // hide, hidden ones for a show — so the panel only has to say which way.
+  const setHidden = async (product, hidden) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = hidden
+        ? await api.hideProduct(product.id)
+        : await api.showProduct(product.id);
+      const where = (result.accounts ?? []).map((a) => a.label).join(', ');
+      setNote(hidden
+        ? `Waiting for approval: it stops being visible on ${where}. `
+          + 'The listing stays, so it can come back without losing its reviews.'
+        : `Waiting for approval: it becomes visible again on ${where}.`);
       await load();
     } catch (err) {
       setError(err.message);
@@ -334,6 +359,24 @@ export default function ProductsPanel({ businessId, isOwner, onSignedOut }) {
                       className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
                     >
                       Choose shops
+                    </button>
+                  )}
+                  {isOwner && product.listings.some((l) => l.state === 'LISTED') && (
+                    <button
+                      onClick={() => { setHidden(product, true); setEditing(null); }}
+                      disabled={busy}
+                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      Hide
+                    </button>
+                  )}
+                  {isOwner && product.listings.some((l) => l.state === 'HIDDEN') && (
+                    <button
+                      onClick={() => { setHidden(product, false); setEditing(null); }}
+                      disabled={busy}
+                      className="rounded-lg border border-emerald-900 px-3 py-1.5 text-xs text-emerald-300 hover:bg-emerald-950/60 disabled:opacity-50"
+                    >
+                      Show again
                     </button>
                   )}
                   {isOwner && confirming !== product.id && (

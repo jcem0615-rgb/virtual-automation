@@ -154,6 +154,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ account_ids: accountIds }),
     }),
+  // Hiding is not deleting: the shop keeps the listing and its reviews, the
+  // buyer stops seeing it. Both directions file an approval like everything
+  // else that reaches a marketplace.
+  hideProduct: (id) => request(`/api/products/${id}/hide`, { method: 'POST' }),
+  showProduct: (id) => request(`/api/products/${id}/show`, { method: 'POST' }),
   deleteProduct: (id) => request(`/api/products/${id}`, { method: 'DELETE' }),
 
   // The lines a new office can be opened for, and opening one.

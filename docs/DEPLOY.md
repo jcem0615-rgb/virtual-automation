@@ -47,7 +47,8 @@ already own — and `backend/desks.js` runs the same claim-prompt-model-file loo
 the workflows run, in this process. Approving then sends from this process too
 (`backend/senders.js`): Messenger and Instagram DMs, Facebook and Instagram
 posts, TikTok posts, buyer chat and listings on Shopee, Lazada and TikTok
-Shop, and email if `EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM` are set.
+Shop (including hiding a listing and showing it again), and email if
+`EMAIL_API_URL`, `EMAIL_API_KEY` and `EMAIL_FROM` are set.
 That is every channel the app has. A workflow still wins wherever its
 `N8N_*_WEBHOOK_URL` is set, so this is the floor, not a ceiling.
 

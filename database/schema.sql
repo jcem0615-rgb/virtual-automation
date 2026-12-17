@@ -749,12 +749,28 @@ CREATE TABLE IF NOT EXISTS product_listings (
   product_id     uuid NOT NULL REFERENCES products(id) ON DELETE CASCADE,
   account_id     uuid NOT NULL REFERENCES platform_accounts(id) ON DELETE CASCADE,
   external_id    text,
+  -- HIDDEN is listed-but-not-visible: the marketplace still holds the
+  -- listing and its id, the buyer cannot see it. Distinct from
+  -- NOT_LISTED on purpose — a hidden listing still exists out there,
+  -- so it blocks deleting the product the way a live one does.
   state          text NOT NULL DEFAULT 'NOT_LISTED'
-                 CHECK (state IN ('NOT_LISTED','PUBLISH_PENDING','LISTED','UPDATE_PENDING','FAILED')),
+                 CHECK (state IN ('NOT_LISTED','PUBLISH_PENDING','LISTED',
+                                  'UPDATE_PENDING','HIDDEN','FAILED')),
   last_synced_at timestamptz,
   last_error     text,
   PRIMARY KEY (product_id, account_id)
 );
+
+-- Widen the state check on a database created before HIDDEN existed. The
+-- table above only applies to a fresh one, and this file is re-run over
+-- volumes that already hold listings.
+DO $$
+BEGIN
+  ALTER TABLE product_listings DROP CONSTRAINT IF EXISTS product_listings_state_check;
+  ALTER TABLE product_listings ADD CONSTRAINT product_listings_state_check
+    CHECK (state IN ('NOT_LISTED','PUBLISH_PENDING','LISTED',
+                     'UPDATE_PENDING','HIDDEN','FAILED'));
+END $$;
 
 CREATE INDEX IF NOT EXISTS products_business_idx ON products (business_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS product_listings_account_idx ON product_listings (account_id, state);

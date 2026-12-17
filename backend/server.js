@@ -2321,7 +2321,9 @@ app.delete('/api/products/:id', wrap(async (req, res) => {
       `${held[0].held} live claim(s) are holding ${existing.sku} — let them run out first`);
   }
 
-  const live = existing.listings.filter((l) => ['LISTED', 'UPDATE_PENDING'].includes(l.state));
+  // A hidden listing is still the shop's, so a delist takes it down as well.
+  const live = existing.listings.filter(
+    (l) => ['LISTED', 'UPDATE_PENDING', 'HIDDEN'].includes(l.state));
   if (!live.length) {
     await tx(async (client) => {
       await client.query(`DELETE FROM products WHERE id = $1 AND business_id = ANY($2::uuid[])`,
@@ -2386,6 +2388,102 @@ app.delete('/api/products/:id', wrap(async (req, res) => {
     note: `it is still live on ${live.length} shop(s); it goes when they confirm`,
   });
 }));
+
+/**
+ * Hide a product's listings, or show them again.
+ *
+ * Hiding is not delisting and the difference matters to a seller: the
+ * marketplace keeps the listing and its id, the buyer cannot see it, and
+ * showing it again is one call rather than a fresh listing that loses its
+ * reviews and its history. A product out of stock for a fortnight wants this;
+ * a product the shop has stopped selling wants DELETE.
+ *
+ * Both directions are the same approval kind with `hidden` saying which way,
+ * because they put the same rows in flight and hand them to the same sender.
+ * Each listing's state before it went in travels on the row, so a rejection
+ * puts a hidden listing back to HIDDEN and a live one back to LISTED rather
+ * than guessing one of them.
+ */
+async function fileHideApproval(req, res, hidden) {
+  const productId = assertUuid(req.params.id, 'product_id');
+  const product = await readProduct(productId);
+  if (!product) throw new HttpError(404, 'product not found');
+  assertInScope(req.user, product.business_id);
+  requireOwner(req.user, product.business_id);
+
+  const from = hidden ? 'LISTED' : 'HIDDEN';
+  const asked = req.body?.account_ids;
+  if (asked !== undefined) {
+    if (!Array.isArray(asked) || !asked.length) {
+      throw new HttpError(400, 'name at least one account, or leave it out for all of them');
+    }
+    for (const id of asked) assertUuid(id, 'account_id');
+  }
+  const wanted = asked === undefined ? null : new Set(asked);
+  const going = product.listings.filter(
+    (l) => l.state === from && (!wanted || wanted.has(l.account_id)));
+  if (!going.length) {
+    throw new HttpError(409, hidden
+      ? 'none of those listings is live, so there is nothing to hide'
+      : 'none of those listings is hidden, so there is nothing to show');
+  }
+
+  const deskId = await deskFor(product.business_id, 'Inventory');
+  const where = going.map((l) => l.label).join(', ');
+  const approval = await tx(async (client) => {
+    const { rows } = await client.query(
+      `INSERT INTO approvals (business_id, agent_id, payload_json)
+       VALUES ($1, $2, $3::jsonb) RETURNING id`,
+      [product.business_id, deskId, JSON.stringify({
+        type: 'product_hide',
+        title: hidden
+          ? `Hide "${product.name}" on ${where}`
+          : `Show "${product.name}" again on ${where}`,
+        draft: hidden
+          ? `${product.name} (${product.sku}) stops being visible on ${where}. `
+            + 'The listing stays, so it can be put back without losing its reviews.'
+          : `${product.name} (${product.sku}) becomes visible again on ${where}.`,
+        channel: going[0].platform,
+        product_id: productId,
+        hidden,
+        // What to put each row back to if this is turned down or nothing
+        // takes it. Not a guess: it is where the row actually was.
+        listings: going.map((l) => ({ account_id: l.account_id, was: l.state })),
+        source: { product_id: productId, requested_by: req.user.email },
+      })],
+    );
+    await client.query(
+      `UPDATE product_listings SET state = 'UPDATE_PENDING', last_error = NULL
+        WHERE product_id = $1 AND account_id = ANY($2::uuid[])`,
+      [productId, going.map((l) => l.account_id)]);
+    await settleAgent(client, {
+      agentId: deskId,
+      businessId: product.business_id,
+      status: 'AWAITING_APPROVAL',
+      message: `${hidden ? 'Hide' : 'Show'} waiting: ${product.name}`.slice(0, 500),
+    });
+    await logAction(client, {
+      businessId: product.business_id,
+      agentId: deskId,
+      approvalId: rows[0].id,
+      action: hidden ? 'PRODUCT_HIDE_SUBMITTED' : 'PRODUCT_SHOW_SUBMITTED',
+      actor: req.user.email,
+      actorUserId: req.user.id,
+      detail: { sku: product.sku, accounts: going.map((l) => l.label) },
+    });
+    return rows[0];
+  });
+
+  res.json({
+    ok: true,
+    needs_approval: true,
+    approval_id: approval.id,
+    accounts: going.map((l) => ({ id: l.account_id, platform: l.platform, label: l.label })),
+  });
+}
+
+app.post('/api/products/:id/hide', wrap((req, res) => fileHideApproval(req, res, true)));
+app.post('/api/products/:id/show', wrap((req, res) => fileHideApproval(req, res, false)));
 
 /**
  * List a product on the accounts its owner picked. Like everything else that
@@ -2581,6 +2679,36 @@ registerApprovalType('product_delist', {
   onRejected: async (payload) => {
     await productRollback(payload.product_id, null);
     return { delete: 'cancelled — the product stays' };
+  },
+});
+
+/**
+ * Hiding and showing put each row back where it actually was, rather than
+ * where `productRollback` would assume. That shared rollback sends every
+ * UPDATE_PENDING row to LISTED, which is right for an edit and wrong here:
+ * a show that is turned down would claim the listing is visible when it is
+ * still hidden.
+ */
+const hideRollback = (payload, failed) => tx(async (client) => {
+  for (const row of payload.listings ?? []) {
+    await client.query(
+      `UPDATE product_listings SET state = $3, last_error = $4
+        WHERE product_id = $1 AND account_id = $2 AND state = 'UPDATE_PENDING'`,
+      [payload.product_id, row.account_id, failed ? 'FAILED' : row.was, failed ?? null]);
+  }
+});
+
+registerApprovalType('product_hide', {
+  label: 'product sync',
+  webhook: () => N8N_PRODUCT_SYNC_WEBHOOK_URL,
+  enrich: async (payload) => ({
+    product: await readProduct(payload.product_id),
+    action: payload.hidden === false ? 'show' : 'hide',
+  }),
+  onDispatchFailed: (payload, why) => hideRollback(payload, why),
+  onRejected: async (payload) => {
+    await hideRollback(payload, null);
+    return { [payload.hidden === false ? 'show' : 'hide']: 'discarded' };
   },
 });
 
@@ -3419,7 +3547,8 @@ async function recordProductListing({ productId, accountId, state, externalId = 
     // leave a listing out there with nothing behind it.
     if (delisting === true) {
       const { rows } = await client.query(
-        `SELECT count(*) FILTER (WHERE state IN ('LISTED','PUBLISH_PENDING','UPDATE_PENDING'))::int AS blocking,
+        `SELECT count(*) FILTER (WHERE state IN ('LISTED','PUBLISH_PENDING',
+                                                 'UPDATE_PENDING','HIDDEN'))::int AS blocking,
                 count(*) FILTER (WHERE state = 'FAILED')::int AS failed
            FROM product_listings WHERE product_id = $1`, [productId]);
       if (rows[0].blocking === 0 && rows[0].failed === 0) {
@@ -3440,8 +3569,8 @@ app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
   const productId = assertUuid(req.params.id, 'product_id');
   const accountId = assertUuid(req.body?.account_id, 'account_id');
   const state = req.body?.state;
-  if (!['LISTED', 'FAILED', 'NOT_LISTED'].includes(state)) {
-    throw new HttpError(400, 'state must be LISTED, FAILED or NOT_LISTED');
+  if (!['LISTED', 'FAILED', 'NOT_LISTED', 'HIDDEN'].includes(state)) {
+    throw new HttpError(400, 'state must be LISTED, HIDDEN, FAILED or NOT_LISTED');
   }
 
   await recordProductListing({

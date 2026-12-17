@@ -615,6 +615,96 @@ async function sendTikTokPost({ credentials, post }) {
 }
 
 /**
+ * Hide or show this product's listing in one Shopee shop.
+ *
+ * One call does both directions: `unlist_item` takes an `item_list` of
+ * `{item_id, unlist}`, so hiding is `unlist: true` and showing again is
+ * `unlist: false`. The listing and its item id stay put either way, which is
+ * the whole difference from `delete_item` below.
+ */
+async function setShopeeListingHidden({ credentials, listing, hidden }) {
+  if (!listing.external_id) {
+    throw new SendFailed(
+      `this shop has no Shopee item id for the product, so there is nothing to ${hidden ? 'hide' : 'show'}`);
+  }
+  const out = await callShopee({
+    credentials,
+    path: '/api/v2/product/unlist_item',
+    body: { item_list: [{ item_id: Number(listing.external_id), unlist: hidden }] },
+    what: hidden ? 'Shopee (hiding the listing)' : 'Shopee (showing the listing)',
+  });
+  // Shopee reports per item here, so a failure for the one item we sent is
+  // inside the list rather than in the top-level `error`.
+  const refused = (out?.failure_list ?? []).find((f) => f.failed_reason || f.failed_error);
+  if (refused) {
+    throw new SendFailed(
+      `Shopee would not ${hidden ? 'hide' : 'show'} it: `
+      + `${refused.failed_reason ?? refused.failed_error}`);
+  }
+  return { external_id: String(listing.external_id) };
+}
+
+/**
+ * Hide or show this product's listing in one TikTok Shop.
+ *
+ * Two endpoints rather than a flag: `products/deactivate` hides, and the
+ * product's status becomes `Seller_deactivated`; `products/activate` shows it
+ * again. Worth knowing about the second one — TikTok puts an activated
+ * product back through its own audit, so the status becomes `Pending` and it is not
+ * visible the moment this returns. The row reads LISTED because that is what
+ * was asked for and accepted; TikTok's own audit is the gap.
+ */
+async function setTikTokListingHidden({ credentials, listing, hidden }) {
+  if (!listing.external_id) {
+    throw new SendFailed(
+      `this shop has no TikTok product id, so there is nothing to ${hidden ? 'hide' : 'show'}`);
+  }
+  await callTikTokShop({
+    credentials,
+    path: `/product/${TIKTOK_VERSION}/products/${hidden ? 'deactivate' : 'activate'}`,
+    body: { product_ids: [String(listing.external_id)] },
+    what: hidden ? 'TikTok Shop (hiding the listing)' : 'TikTok Shop (showing the listing)',
+  });
+  return { external_id: String(listing.external_id) };
+}
+
+/**
+ * Hide this product's listing in one Lazada shop. Showing it again is the
+ * half Lazada does not publish: `/product/deactivate` exists and is used
+ * here, and there is no documented `/product/activate` to match it — the
+ * historical way back was a `/product/update` carrying the product's status,
+ * which is not a field this code has ever had confirmed. So a show on Lazada
+ * refuses by name rather than sending a guess, and says where to do it
+ * instead.
+ *
+ * Note the parameter name: this endpoint takes `apiRequestBody`, not the
+ * `payload` that `/product/create` and `/product/update` take. Signing the
+ * wrong name produces a signature Lazada will not reproduce.
+ */
+async function setLazadaListingHidden({ credentials, account, listing, hidden }) {
+  if (!hidden) {
+    throw new SendFailed(
+      'Lazada publishes no endpoint to show a hidden listing again — only '
+      + '/product/deactivate to hide one. Put it back from Seller Centre, or '
+      + 'take the listing down here and list it again.');
+  }
+  if (!listing.external_id) {
+    throw new SendFailed('this shop has no Lazada item id for the product, so there is nothing to hide');
+  }
+  await callLazada({
+    credentials,
+    account,
+    path: '/product/deactivate',
+    params: {
+      apiRequestBody:
+        `<Request><Product><ItemId>${String(listing.external_id)}</ItemId></Product></Request>`,
+    },
+    what: 'Lazada (hiding the listing)',
+  });
+  return { external_id: String(listing.external_id) };
+}
+
+/**
  * Take this product's listing off one Shopee shop — permanently.
  *
  * Shopee has two calls here and they are not interchangeable:
@@ -707,7 +797,7 @@ export function describeSenders() {
     'Shopee chat and listings', 'Lazada chat and listings',
     'TikTok Shop chat and listings', 'TikTok posts', email]
     .filter(Boolean).join(', ')
-    + '; a delist removes the listing permanently on all three';
+    + '; a delist removes the listing, hiding keeps it (showing again: not Lazada)';
 }
 
 /**
@@ -726,10 +816,12 @@ export async function sendApproval(ctx, { approval, payload, extra = {} }) {
   if (kind === 'post_publish' || kind === 'post_update' || kind === 'post_promo') {
     return sendPost(ctx, { payload, post: extra.post });
   }
-  if (kind === 'product_publish' || kind === 'product_update' || kind === 'product_delist') {
-    return sendListings(ctx, {
-      payload, product: extra.product, delisting: kind === 'product_delist',
-    });
+  if (kind === 'product_publish' || kind === 'product_update'
+      || kind === 'product_delist' || kind === 'product_hide') {
+    const action = kind === 'product_delist' ? 'delist'
+      : kind === 'product_hide' ? (payload.hidden === false ? 'show' : 'hide')
+        : 'list';
+    return sendListings(ctx, { product: extra.product, action });
   }
   // sales_reply and anything a desk was simply asked to write.
   return sendDirect(ctx, { approval, payload });
@@ -855,24 +947,29 @@ async function sendPost(ctx, { payload, post }) {
  * a product published to a second shop later still creates there while
  * updating where it is already live.
  */
-async function sendListings(ctx, { product, delisting }) {
+async function sendListings(ctx, { product, action }) {
   if (!product) return { ok: false, results: [{ error: 'that product is gone' }] };
   const pending = (product.listings ?? []).filter(
     (l) => l.state === 'PUBLISH_PENDING' || l.state === 'UPDATE_PENDING');
   if (!pending.length) return { ok: true, results: [] };
 
+  const delisting = action === 'delist';
+  // Where each copy lands when the marketplace accepts it. A hidden listing
+  // is still the shop's, which is why it is not NOT_LISTED.
+  const settled = { delist: 'NOT_LISTED', hide: 'HIDDEN', show: 'LISTED', list: 'LISTED' }[action];
+
   const results = [];
   for (const listing of pending) {
     try {
-      const send = pickListingSender(listing.platform, delisting);
+      const send = pickListingSender(listing.platform, action);
       const credentials = await ctx.credentialsFor(listing.account_id);
       const account = await ctx.accountFor(listing.account_id);
-      const out = await send({ credentials, account, product, listing });
+      const out = await send({ credentials, account, product, listing, hidden: action === 'hide' });
 
       await ctx.recordProductListing({
         productId: product.id,
         accountId: listing.account_id,
-        state: delisting ? 'NOT_LISTED' : 'LISTED',
+        state: settled,
         externalId: delisting ? null : out.external_id,
         delisting,
       });
@@ -897,23 +994,18 @@ async function sendListings(ctx, { product, delisting }) {
  * nobody has written a sender for must refuse by name rather than be handed
  * to whichever sender happens to be first.
  */
-function pickListingSender(platform, delisting) {
-  if (delisting) {
-    const remove = {
-      shopee: removeShopeeListing,
-      lazada: removeLazadaListing,
-      tiktok: removeTikTokListing,
-    }[platform];
-    if (remove) return remove;
-  } else {
-    const send = {
-      shopee: sendShopeeListing,
-      lazada: sendLazadaListing,
-      tiktok: sendTikTokListing,
-    }[platform];
-    if (send) return send;
-  }
-  throw new SendFailed(`nothing here knows how to list on ${platform}`);
+function pickListingSender(platform, action) {
+  const byAction = {
+    list: { shopee: sendShopeeListing, lazada: sendLazadaListing, tiktok: sendTikTokListing },
+    delist: { shopee: removeShopeeListing, lazada: removeLazadaListing, tiktok: removeTikTokListing },
+    hide: { shopee: setShopeeListingHidden, lazada: setLazadaListingHidden,
+      tiktok: setTikTokListingHidden },
+    show: { shopee: setShopeeListingHidden, lazada: setLazadaListingHidden,
+      tiktok: setTikTokListingHidden },
+  }[action] ?? {};
+  const send = byAction[platform];
+  if (send) return send;
+  throw new SendFailed(`nothing here knows how to ${action === 'list' ? 'list' : action} on ${platform}`);
 }
 
 /** A reply with no thread behind it — what a desk was asked to write. */

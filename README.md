@@ -683,11 +683,12 @@ stay two of each.
 Where a webhook **is** set it still wins, so a customised workflow is never
 quietly bypassed.
 
-One behaviour worth knowing before you use it: a delist **deletes** the
-listing on all three marketplaces rather than hiding it. Each platform has a
-hiding call too (Shopee `unlist_item`, TikTok `products/deactivate`), and this
-app deliberately uses the removing one, because its own delist drops the
-product row once every shop confirms.
+Two things a seller should know the difference between. **Delete** removes the
+listing from the marketplace for good. **Hide** (the Hide button on a product,
+`POST /api/products/:id/hide`) keeps the listing and its reviews and just stops
+buyers seeing it — right for something out of stock for a fortnight. *Show
+again* puts it back in one call on Shopee and TikTok Shop; Lazada publishes no
+endpoint for that, so there it says so and you un-hide from Seller Centre.
 
 One thing to know before trusting the marketplaces. The Shopee, Lazada and
 TikTok signers are the ones the workflows already use, checked against each
