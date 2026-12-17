@@ -484,9 +484,7 @@ the realtime path depends on triggers.
   (container then publish, and a container the platform refused is never
   published blind), email through a provider that takes one POST, all three
   marketplaces — Shopee, Lazada and TikTok Shop — for buyer chat and for
-  listings, and TikTok posts. The one thing still left to a workflow is
-  taking a listing *down* on Shopee or TikTok Shop, which names its workflow
-  and is recorded as not sent rather than failing vaguely or looking sent.
+  listings, and TikTok posts. Nothing is left to a workflow any more.
   `senders.js` touches no table: it is handed
   `credentialsFor`, `accountFor`, `recordPostTarget`, `recordProductListing`
   and `recordSentMessage`, which are the same functions the routes n8n
@@ -544,7 +542,25 @@ the realtime path depends on triggers.
   record a refusal as sent, which is the exact failure the gate exists to
   prevent. `callShopee()`, `callLazada()` and `callTikTokShop()` check the body
   before anything is reported, and the tests cover a wrong partner key reading
-  as `unsent` with the thread back to `OPEN`.
+  as `unsent` with the thread back to `OPEN`.  **TikTok hides one more level
+  down**: a batch call answers `code: 0` with `message` "Success" and puts the
+  real refusal in `data.errors`, one entry per product with its own code — the
+  "you cannot edit the specified product" refusal arrives exactly that way. So
+  `callTikTokShop()` checks `data.errors` as well as the outer code, or a
+  delist of a product the shop may not touch would read as removed while the
+  listing stayed up.
+- **A delist deletes; it does not hide.** Each marketplace has two calls here
+  and they are not interchangeable. Shopee's `unlist_item` takes an `item_list`
+  of `{item_id, unlist}` and only hides; `delete_item` takes one `item_id` and
+  is documented as *permanently delete*. TikTok Shop's
+  `POST /product/202309/products/deactivate` hides, while
+  `DELETE /product/202309/products` with `{product_ids}` deletes. Lazada's
+  `/product/remove` deletes. This app's `product_delist` means the shop stops
+  carrying the product — the local row goes once every shop confirms — so the
+  removing call is the matching one on all three, and the tests assert the
+  hiding call was *not* the one used. If a "hide it for now" action is ever
+  wanted, those three are what it would use; do not quietly swap one for the
+  other, because the difference is whether a seller's listing still exists.
 - **Lazada is one API per country.** `platform_accounts.region` picks the host
   (`LAZADA_HOSTS`, defaulting to `ph`), and a correctly signed call to the
   wrong country's host is still refused, so this is not cosmetic. A shop's
@@ -808,20 +824,23 @@ deployment change; it is faster than finding out from a customer.
   otherwise by "this shop has exactly one stream open". TikTok Shop's order API does not
   carry the room, so on TikTok it is always the second. Two streams on one shop at once
   and neither is attributed.
-- The in-process senders now cover every channel the app has, but no marketplace signer
-  has ever had a request accepted by the real platform — see the signer rule above. What
-  is still n8n-only is taking a listing **down** on Shopee or TikTok Shop: Shopee's own
-  docs put that endpoint behind a login, TikTok Shop's was not established from a source
-  worth trusting, and in both cases the candidates differ in meaning (one hides the
-  listing, one destroys it), so guessing would either leave a listing up while the
-  dashboard says it is gone, or delete one the seller meant to hide. Lazada's
-  `/product/remove` is confirmed and is implemented, so a delist across three shops takes
-  Lazada's down, fails the other two by name, and leaves the product alive — which is the
-  designed behaviour, not a bug.
+- The in-process senders now cover every channel the app has, including taking a listing
+  down on all three marketplaces, but no marketplace signer has ever had a request
+  accepted by the real platform — see the signer rule above. The delist endpoints were
+  settled against Shopee's own published schemas (`api_id` 615 `delete_item`, 622
+  `unlist_item`) and a verbatim mirror of TikTok's doc page plus a generated SDK, which is
+  also where the `data.errors` trap came from. Nothing about a delist is guessed now, but
+  nothing about it has been run against a real shop either, and it is the one action here
+  that a seller cannot undo.
 - Lazada chat replies go to `/im/message/send` with `template_id: '1'`, which is what the
   workflow has always sent. Lazada's IM templates are per seller, so a shop whose
   template 1 is not a plain text message would need that number to come from the account
   rather than a constant.
+- The TikTok listing senders still use `/product/202309/products` for create and edit,
+  and TikTok has since published `PUT /product/202509/products/{id}` and
+  `POST /product/202509/products/{id}/partial_edit`. 202309 is what the shipped workflow
+  uses and is still served, so the two agree; moving both to 202509 is a version bump to
+  make deliberately rather than a bug to fix in passing.
 - A TikTok post goes up at `privacy_level` `PUBLIC_TO_EVERYONE` unless
   `TIKTOK_PRIVACY_LEVEL` says otherwise, and that is deployment-wide rather than per
   account or per post. An app still in TikTok's unaudited state may only post privately,

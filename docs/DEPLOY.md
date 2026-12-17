@@ -59,12 +59,10 @@ live seller keys. Watch the first send on a newly connected shop; a signing
 mistake arrives as `error_sign`, `IncompleteSignature` or code `105000` in
 that row's `last_error`.
 
-**Does not:** taking a listing **down** on Shopee or TikTok Shop — that needs
-**n8n**, and says so by name rather than looking sent. Nor the order sweep and
-the other scheduled rounds: nothing on a serverless host schedules anything, so
-the daily record and the marketing round need a cron somewhere else. Running
-`llama3.1` locally rather than against a hosted endpoint wants several GB of
-RAM, which a small instance does not have.
+**Does not:** the order sweep and the other scheduled rounds — nothing on a
+serverless host schedules anything, so the daily record and the marketing round
+need a cron somewhere else. Running `llama3.1` locally rather than against a
+hosted endpoint wants several GB of RAM, which a small instance does not have.
 
 ## Deploying the backend
 

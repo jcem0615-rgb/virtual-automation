@@ -22,9 +22,10 @@
 // What is here: every channel this app has. Meta — Messenger and Instagram
 // DMs, Facebook posts, Instagram posts — email through a provider that takes
 // one POST, and all three marketplaces: Shopee, Lazada and TikTok Shop, for
-// buyer chat and for listings, plus TikTok posts. The one thing still left
-// to a workflow is taking a listing *down* on Shopee or TikTok Shop, and
-// `DELIST_NEEDS_WORKFLOW` says why.
+// buyer chat and for listings, plus TikTok posts. Nothing is left to a
+// workflow any more. Taking a listing down is a *permanent* removal on each;
+// see the note above `removeShopeeListing` for the call every platform has
+// beside it that only hides a listing instead.
 //
 // About the three signers, because this is the part that is worth
 // distrusting. They are not invented here. Each is the same signer the
@@ -76,19 +77,6 @@ const LAZADA_HOSTS = {
   th: 'https://api.lazada.co.th/rest',
   id: 'https://api.lazada.co.id/rest',
   vn: 'https://api.lazada.vn/rest',
-};
-
-/**
- * Taking a listing down is only done here where the endpoint is confirmed.
- * Shopee's sits behind a login and TikTok Shop's was not established from a
- * source worth trusting, and in both cases the candidates differ in meaning:
- * one hides the listing, one destroys it. Guessing would either leave a
- * listing up while the dashboard says it is gone, or delete one the seller
- * meant to hide. Lazada's `/product/remove` is confirmed and is implemented.
- */
-const DELIST_NEEDS_WORKFLOW = {
-  shopee: 'workflow_product_sync.json',
-  tiktok: 'workflow_product_sync.json',
 };
 
 class SendFailed extends Error {}
@@ -516,6 +504,16 @@ async function callTikTokShop({ credentials, path, method = 'POST', body, what }
   if (out.code !== undefined && Number(out.code) !== 0) {
     throw new SendFailed(`${what} refused (${out.code}): ${out.message ?? 'no reason given'}`);
   }
+  // And one level deeper: a batch call answers `code: 0, message: 'Success'`
+  // while `data.errors` lists the items it would not touch, each with its own
+  // code — "You can't edit other sellers' products" arrives that way. A
+  // sender that stopped at the outer code would record those as done.
+  const failed = out.data?.errors;
+  if (Array.isArray(failed) && failed.length) {
+    const first = failed[0];
+    throw new SendFailed(
+      `${what} refused (${first.code ?? 'no code'}): ${first.message ?? 'no reason given'}`);
+  }
   return out.data ?? out;
 }
 
@@ -616,6 +614,53 @@ async function sendTikTokPost({ credentials, post }) {
   return { external_id: out?.data?.publish_id ? String(out.data.publish_id) : null };
 }
 
+/**
+ * Take this product's listing off one Shopee shop — permanently.
+ *
+ * Shopee has two calls here and they are not interchangeable:
+ * `unlist_item` takes an `item_list` of `{item_id, unlist}` and only hides a
+ * listing, while `delete_item` takes one `item_id` and is documented as
+ * "permanently delete". This app's delist means the shop should no longer
+ * carry the product at all — the row goes once every shop confirms — so
+ * `delete_item` is the matching call, as Lazada's `/product/remove` is.
+ * If a "hide it for now" action is ever wanted, `unlist_item` is what it
+ * would use; do not quietly swap one for the other.
+ */
+async function removeShopeeListing({ credentials, listing }) {
+  if (!listing.external_id) {
+    throw new SendFailed('this shop has no Shopee item id for the product, so there is nothing to remove');
+  }
+  await callShopee({
+    credentials,
+    path: '/api/v2/product/delete_item',
+    body: { item_id: Number(listing.external_id) },
+    what: 'Shopee (removing the listing)',
+  });
+  return { external_id: null };
+}
+
+/**
+ * Take this product's listing off one TikTok Shop — permanently.
+ *
+ * Same pair as Shopee: `POST /product/202309/products/deactivate` hides,
+ * `DELETE /product/202309/products` deletes, and delete is what a delist
+ * means here. The body takes up to 20 ids; one goes out because one listing
+ * is one shop's copy, and a result belongs to the row that went in.
+ */
+async function removeTikTokListing({ credentials, listing }) {
+  if (!listing.external_id) {
+    throw new SendFailed('this shop has no TikTok product id, so there is nothing to remove');
+  }
+  await callTikTokShop({
+    credentials,
+    path: `/product/${TIKTOK_VERSION}/products`,
+    method: 'DELETE',
+    body: { product_ids: [String(listing.external_id)] },
+    what: 'TikTok Shop (removing the listing)',
+  });
+  return { external_id: null };
+}
+
 /** Take this product's listing back off one Lazada shop. */
 async function removeLazadaListing({ credentials, account, product }) {
   await callLazada({
@@ -659,10 +704,10 @@ async function sendEmail({ to, subject, text }) {
 export function describeSenders() {
   const email = process.env.EMAIL_API_URL ? 'email' : null;
   return ['Meta DMs', 'Facebook posts', 'Instagram posts',
-    'Shopee chat and listings', 'Lazada chat, listings and removals',
+    'Shopee chat and listings', 'Lazada chat and listings',
     'TikTok Shop chat and listings', 'TikTok posts', email]
     .filter(Boolean).join(', ')
-    + '; taking a Shopee or TikTok listing down still needs n8n';
+    + '; a delist removes the listing permanently on all three';
 }
 
 /**
@@ -854,13 +899,12 @@ async function sendListings(ctx, { product, delisting }) {
  */
 function pickListingSender(platform, delisting) {
   if (delisting) {
-    if (platform === 'lazada') return removeLazadaListing;
-    if (DELIST_NEEDS_WORKFLOW[platform]) {
-      throw new SendFailed(
-        `taking a ${platform} listing down is not sent in-process: the endpoint `
-        + 'could not be confirmed, and the wrong one either hides or destroys the '
-        + `listing. Run ${DELIST_NEEDS_WORKFLOW[platform]} for this one.`);
-    }
+    const remove = {
+      shopee: removeShopeeListing,
+      lazada: removeLazadaListing,
+      tiktok: removeTikTokListing,
+    }[platform];
+    if (remove) return remove;
   } else {
     const send = {
       shopee: sendShopeeListing,

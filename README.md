@@ -681,8 +681,13 @@ it is sending as, so two Facebook pages or two Shopee shops on one business
 stay two of each.
 
 Where a webhook **is** set it still wins, so a customised workflow is never
-quietly bypassed. One thing is not sent from here and says so by name rather
-than looking sent: taking a listing **down** on Shopee or TikTok Shop.
+quietly bypassed.
+
+One behaviour worth knowing before you use it: a delist **deletes** the
+listing on all three marketplaces rather than hiding it. Each platform has a
+hiding call too (Shopee `unlist_item`, TikTok `products/deactivate`), and this
+app deliberately uses the removing one, because its own delist drops the
+product row once every shop confirms.
 
 One thing to know before trusting the marketplaces. The Shopee, Lazada and
 TikTok signers are the ones the workflows already use, checked against each

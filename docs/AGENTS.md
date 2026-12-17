@@ -106,8 +106,8 @@ which between them cover every channel the app has: Messenger, Instagram,
 Facebook pages, TikTok, email, and chat and listings on all three
 marketplaces. The other three have nothing behind them, so an approval under
 one of those is recorded as having nowhere to go rather than looking sent.
-Taking a listing down on Shopee or TikTok Shop is never sent in-process and
-says so by name. Either way a workflow wins wherever its variable is set, so
+Note that a delist sent from this process deletes the listing rather than
+hiding it. Either way a workflow wins wherever its variable is set, so
 setting these is what puts your own n8n back in charge — which is also how you
 get the marketplace senders that have actually been run against the real
 platforms, rather than the in-process ones that have not.

@@ -205,9 +205,9 @@ const covered = {
     'every chat channel is answered from this process instead \u2014 Messenger, '
     + 'Instagram DMs, Shopee, Lazada, TikTok Shop and email.'],
   N8N_PRODUCT_SYNC_WEBHOOK_URL: ['an approved listing reaches its shops',
-    'Shopee, Lazada and TikTok Shop listings are created and edited from this '
-    + 'process instead, and Lazada can also take one down; taking a Shopee or '
-    + 'TikTok Shop listing down is not, and says so.'],
+    'Shopee, Lazada and TikTok Shop listings are created, edited and taken '
+    + 'down from this process instead. A delist deletes the listing rather '
+    + 'than hiding it, on all three.'],
 };
 for (const [name, [works, instead]] of Object.entries(covered)) {
   if (url(name)) good(`${name} is set — ${works}`);
