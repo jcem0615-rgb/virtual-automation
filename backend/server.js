@@ -910,7 +910,7 @@ async function sendInProcess(approval, payload, extra) {
   try {
     const out = await sendApproval({
       recordSentMessage: outbound.recordSentMessage,
-      recordPostTarget,
+      recordPostTarget: (args) => recordPostTarget({ ...args, actor: 'sender' }),
       recordProductListing: (args) => recordProductListing({ ...args, actor: 'sender' }),
       credentialsFor: credentialsForAccount,
       accountFor: readAccountRow,
@@ -2354,6 +2354,10 @@ app.delete('/api/products/:id', wrap(async (req, res) => {
         channel: live[0].platform,
         product_id: productId,
         account_ids: live.map((l) => l.account_id),
+        // Where each row was before it went in flight. A delist can pull in
+        // a HIDDEN listing, and a shared rollback that sends everything back
+        // to LISTED would then say a hidden listing is on sale.
+        listings: live.map((l) => ({ account_id: l.account_id, was: l.state })),
         delete_after: true,
         source: { product_id: productId, requested_by: req.user.email },
       })],
@@ -2667,6 +2671,25 @@ registerApprovalType('post_promo', {
   },
 });
 
+/**
+ * Put each listing back where it actually was, from the `was` the approval
+ * recorded when it took the row.
+ *
+ * `productRollback` cannot do this: it sends every UPDATE_PENDING row to
+ * LISTED, which is right for an edit and wrong for anything that can take a
+ * row out of some other state. A turned-down *show* would claim a listing is
+ * visible while it is still hidden, and a turned-down *delist* would do the
+ * same to a hidden listing it had pulled in.
+ */
+const restoreListings = (payload, failed) => tx(async (client) => {
+  for (const row of payload.listings ?? []) {
+    await client.query(
+      `UPDATE product_listings SET state = $3, last_error = $4
+        WHERE product_id = $1 AND account_id = $2 AND state = 'UPDATE_PENDING'`,
+      [payload.product_id, row.account_id, failed ? 'FAILED' : row.was, failed ?? null]);
+  }
+});
+
 registerApprovalType('product_delist', {
   label: 'product sync',
   webhook: () => N8N_PRODUCT_SYNC_WEBHOOK_URL,
@@ -2675,27 +2698,11 @@ registerApprovalType('product_delist', {
     // The sync workflow needs telling this is a removal, not an edit.
     action: 'delist',
   }),
-  onDispatchFailed: (payload, why) => productRollback(payload.product_id, why),
+  onDispatchFailed: (payload, why) => restoreListings(payload, why),
   onRejected: async (payload) => {
-    await productRollback(payload.product_id, null);
+    await restoreListings(payload, null);
     return { delete: 'cancelled — the product stays' };
   },
-});
-
-/**
- * Hiding and showing put each row back where it actually was, rather than
- * where `productRollback` would assume. That shared rollback sends every
- * UPDATE_PENDING row to LISTED, which is right for an edit and wrong here:
- * a show that is turned down would claim the listing is visible when it is
- * still hidden.
- */
-const hideRollback = (payload, failed) => tx(async (client) => {
-  for (const row of payload.listings ?? []) {
-    await client.query(
-      `UPDATE product_listings SET state = $3, last_error = $4
-        WHERE product_id = $1 AND account_id = $2 AND state = 'UPDATE_PENDING'`,
-      [payload.product_id, row.account_id, failed ? 'FAILED' : row.was, failed ?? null]);
-  }
 });
 
 registerApprovalType('product_hide', {
@@ -2705,9 +2712,9 @@ registerApprovalType('product_hide', {
     product: await readProduct(payload.product_id),
     action: payload.hidden === false ? 'show' : 'hide',
   }),
-  onDispatchFailed: (payload, why) => hideRollback(payload, why),
+  onDispatchFailed: (payload, why) => restoreListings(payload, why),
   onRejected: async (payload) => {
-    await hideRollback(payload, null);
+    await restoreListings(payload, null);
     return { [payload.hidden === false ? 'show' : 'hide']: 'discarded' };
   },
 });
@@ -3536,7 +3543,11 @@ async function recordProductListing({ productId, accountId, state, externalId = 
     );
     await logAction(client, {
       businessId: product.business_id,
-      action: state === 'LISTED' ? 'PRODUCT_LISTED' : 'PRODUCT_LISTING_FAILED',
+      // What the shop did, not whether it was the one state we expected. A
+      // hide and a delist both succeed into a state that is not LISTED, and
+      // calling either a failure puts a lie in the log a seller reads.
+      action: { LISTED: 'PRODUCT_LISTED', HIDDEN: 'PRODUCT_HIDDEN',
+        NOT_LISTED: 'PRODUCT_DELISTED' }[state] ?? 'PRODUCT_LISTING_FAILED',
       actor,
       detail: { sku: product.sku, state, error },
     });
@@ -3589,7 +3600,12 @@ app.post('/api/internal/products/:id/listings', wrap(async (req, res) => {
  * only ever be set one way. The account is what a result belongs to: two
  * pages on one platform are two rows, not one overwriting the other.
  */
-async function recordPostTarget({ postId, accountId, state, externalId = null, error = null }) {
+async function recordPostTarget({ postId, accountId, state, externalId = null,
+                                  error = null, actor = 'n8n' }) {
+  const post = await readPost(postId);
+  if (!post) throw new HttpError(404, 'post not found');
+  const platform = (post.targets ?? []).find((t) => t.account_id === accountId)?.platform ?? null;
+
   await tx(async (client) => {
     await client.query(
       `UPDATE social_post_targets
@@ -3607,6 +3623,18 @@ async function recordPostTarget({ postId, accountId, state, externalId = null, e
           SELECT 1 FROM social_post_targets
            WHERE post_id = $1 AND state IN ('UPDATE_PENDING', 'PUBLISH_PENDING'))`,
       [postId]);
+    // In the same transaction as the state it describes, and inside the
+    // shared function so the in-process senders write it too. Without this
+    // a post that went out from here changed no log id at all, and the
+    // dashboard — which only refetches when that id moves — would sit on
+    // "sending" for a copy that is already live.
+    await logAction(client, {
+      businessId: post.business_id,
+      agentId: post.agent_id,
+      action: state === 'PUBLISHED' ? 'POST_SYNCED_OUT' : 'POST_SYNC_FAILED',
+      actor,
+      detail: { platform, state, error },
+    });
   });
 }
 
@@ -3619,6 +3647,14 @@ async function credentialsForAccount(accountId) {
   if (!accountId) throw new HttpError(400, 'no account to send as');
   const account = await readAccountRow(accountId);
   if (!account) throw new HttpError(404, 'account not found');
+  // The same two refusals the token-gated route makes before it hands keys
+  // over. Suspension closes a business everywhere, and "everywhere" has to
+  // include the path that does not go through HTTP.
+  const { rows: business } = await q(
+    'SELECT is_active FROM businesses WHERE id = $1', [account.business_id]);
+  if (!business[0]?.is_active) {
+    throw new HttpError(423, 'this business is suspended');
+  }
   if (!account.sync_enabled) {
     throw new HttpError(423, `sync is paused for ${account.label}`);
   }
@@ -3667,15 +3703,6 @@ app.post('/api/internal/posts/:id/targets', wrap(async (req, res) => {
   await recordPostTarget({
     postId, accountId: target.account_id, state,
     externalId: externalId ?? null, error: error ?? null,
-  });
-  await tx(async (client) => {
-    await logAction(client, {
-      businessId: post.business_id,
-      agentId: post.agent_id,
-      action: state === 'PUBLISHED' ? 'POST_SYNCED_OUT' : 'POST_SYNC_FAILED',
-      actor: 'n8n',
-      detail: { platform, state, error: error ?? null },
-    });
   });
 
   res.json({ ok: true, post: await readPost(postId) });

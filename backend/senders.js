@@ -147,13 +147,19 @@ async function sendMetaDirectMessage({ credentials, conversation, text }) {
       'this thread has no Meta id for the buyer, so there is nobody to send to');
   }
 
-  const out = await call(`${GRAPH}/me/messages?access_token=${encodeURIComponent(token)}`, {
+  // The token goes in the body, not the query string, as it does for the
+  // Facebook and Instagram senders below. A URL is the part of a request
+  // most likely to be written down by something in the middle — an egress
+  // proxy, a platform access log, an error report — and a page token is
+  // long-lived and lets its holder read and answer as the seller.
+  const out = await call(`${GRAPH}/me/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       recipient: { id: recipient },
       message: { text: text.slice(0, 2000) },
       messaging_type: 'RESPONSE',
+      access_token: token,
     }),
   }, 'Messenger');
   return { external_id: out.message_id ?? null };

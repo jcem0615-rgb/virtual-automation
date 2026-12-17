@@ -473,8 +473,10 @@ the realtime path depends on triggers.
   nowhere to run n8n, not a replacement for one that has it.
   The three rules the workflows hold, this holds. **Every sender reads the
   credentials of the account it is sending as** — `credentialsForAccount()`,
-  which is `GET /api/internal/accounts/:id/credentials` without the HTTP, log
-  line included; never `$env`, never a deployment-wide page. **A sender that
+  which is `GET /api/internal/accounts/:id/credentials` without the HTTP: the
+  same 423 for a suspended business and for a shop whose sync is paused, and
+  the same `ACCOUNT_CREDENTIALS_READ` line; never `$env`, never a
+  deployment-wide page. **A sender that
   cannot do the job says so**, as a `FAILED` row with words a person can act
   on. **Which copy a result belongs to comes from the item that went in** —
   `sendPost()` and `sendListings()` walk the copies that were pending when
@@ -597,14 +599,15 @@ the realtime path depends on triggers.
   nothing behind it. A delist **takes hidden copies down too**, for the same
   reason. And `products.status` reads `DRAFT` while every copy is hidden,
   because the product is genuinely not buyable anywhere.
-- **Hide and show put each row back where it was, not where a default would
-  guess.** Both directions are one kind, `product_hide`, with `hidden` saying
-  which way, and the approval carries `listings: [{account_id, was}]` — the
-  state each row actually held when it went in. `hideRollback()` restores from
-  that rather than using the shared `productRollback()`, which sends every
-  `UPDATE_PENDING` row to `LISTED`. That is right for an edit and wrong here: a
-  rejected *show* would otherwise claim a listing is visible while it is still
-  hidden. There is a test for each direction of that no.
+- **A rollback puts each row back where it was, not where a default would
+  guess.** `product_hide` and `product_delist` both carry
+  `listings: [{account_id, was}]` — the state each row actually held when it
+  went in — and both roll back through `restoreListings()` rather than the
+  shared `productRollback()`, which sends every `UPDATE_PENDING` row to
+  `LISTED`. That is right for an edit and wrong for anything that can take a
+  row out of some other state: a rejected *show* would claim a listing is
+  visible while it is still hidden, and a rejected *delist* would do the same
+  to the hidden listing it had pulled in. There is a test for each.
 - **On Lazada, hiding and showing are two different endpoints.** Lazada
   publishes `/product/deactivate` and no `/product/activate`, so the two
   directions cannot be symmetrical. Hiding is `/product/deactivate`, which is
@@ -642,7 +645,13 @@ the realtime path depends on triggers.
   user's email, `actor_user_id` the row) or `n8n` for an automated one — and `sender`
   where it was the backend's own sender rather than a workflow, because on a deployment
   with no n8n anywhere, writing `n8n` would be a lie in the one log a seller reads to
-  find out what happened.
+  find out what happened. The line belongs **inside** the function that makes the
+  change — `recordPostTarget()`, `recordProductListing()`, `recordSentMessage()` — and in
+  the same transaction, not in the route around it. A log written by the route alone is
+  one the in-process senders never write, and on the polling deployment that is a copy
+  that reads "sending" for ever, because the dashboard only refetches when the newest
+  log id moves. The action says what happened, so a hide is `PRODUCT_HIDDEN` and a
+  delist `PRODUCT_DELISTED`; only a real failure is `PRODUCT_LISTING_FAILED`.
 - `/api/internal/*` requires the `x-internal-token` header. It is for n8n, not the browser.
 
 ## Conventions
