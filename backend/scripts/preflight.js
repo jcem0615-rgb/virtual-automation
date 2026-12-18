@@ -205,23 +205,30 @@ const covered = {
     'every chat channel is answered from this process instead \u2014 Messenger, '
     + 'Instagram DMs, Shopee, Lazada, TikTok Shop and email.'],
   N8N_PRODUCT_SYNC_WEBHOOK_URL: ['an approved listing reaches its shops',
-    'Shopee, Lazada and TikTok Shop listings are created, edited, hidden and '
-    + 'taken down from this process instead. A delist deletes the listing and '
-    + 'hiding keeps it, on all three; a shown product goes back through review '
-    + 'on TikTok and Lazada before buyers see it.'],
+    'Shopee, Lazada and TikTok Shop listings are created and edited from this '
+    + 'process instead.'],
 };
 for (const [name, [works, instead]] of Object.entries(covered)) {
   if (url(name)) good(`${name} is set — ${works}`);
   else warn(`${name} is not set`, instead);
 }
 good(`without a workflow, this process can send: ${describeSenders()}`);
-if (!url('N8N_CHAT_WEBHOOK_URL') || !url('N8N_PRODUCT_SYNC_WEBHOOK_URL')) {
-  warn('the marketplace signers have never been accepted by the real platforms',
-    'They are the same signers the workflows use, checked against those '
-    + 'platforms\u2019 own SDKs and pinned by tests, but nobody here has live '
-    + 'seller keys. Watch the first send on a new shop: a signing mistake '
-    + 'comes back as error_sign or IncompleteSignature in last_error.');
-}
+// Hiding and delisting never go to the workflow, set or not: its own
+// One Item Per Account node reads the accounts out of `account_ids`, which a
+// hide does not carry, and then decides create-or-update from the listing
+// without ever reading the action the backend sent. So it cannot take a hide
+// at all and would re-push a delisted listing rather than remove it.
+good('hiding a listing and taking one down always happen in this process — '
+  + 'the product sync workflow has no branch for either. A delist deletes the '
+  + 'listing and hiding keeps it, on all three marketplaces; a shown product '
+  + 'goes back through review on TikTok and Lazada before buyers see it.');
+// Unconditional now: a hide or a delist is signed in this process on every
+// deployment, so there is no configuration in which these signers are unused.
+warn('the marketplace signers have never been accepted by the real platforms',
+  'They are the same signers the workflows use, checked against those '
+  + 'platforms\u2019 own SDKs and pinned by tests, but nobody here has live '
+  + 'seller keys. Watch the first send on a new shop: a signing mistake '
+  + 'comes back as error_sign or IncompleteSignature in last_error.');
 
 const reachable = async (name) => {
   const target = url(name);

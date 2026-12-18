@@ -905,9 +905,28 @@ export async function sendApproval(ctx, { approval, payload, extra = {} }) {
 async function sendChatReply(ctx, { approval, payload, conversation }) {
   const text = String(payload.draft ?? '').trim();
   const conversationId = payload.conversation_id ?? conversation?.id ?? null;
-  if (!conversationId) return sendDirect(ctx, { approval, payload });
+  if (!conversationId) {
+    // A chase is addressed to an order, and these marketplaces do not let a
+    // seller open a conversation — only reply inside one. With no thread
+    // there is genuinely nowhere to put it, so say which buyer and on which
+    // shop rather than falling through to "nothing knows how to send on
+    // shopee_chat", which reads like a missing sender.
+    const channel = payload.channel ?? '';
+    if (channel && channel !== 'email') {
+      return { ok: false, results: [{ error:
+        `${channel.replace(/_/g, ' ')} only takes a reply inside a thread the buyer `
+        + `started, and ${payload.recipient ?? 'this buyer'} has none on this shop — `
+        + 'chase them from their conversation in the inbox, or on the order itself' }] };
+    }
+    return sendDirect(ctx, { approval, payload });
+  }
 
   const channel = conversation?.channel ?? payload.channel ?? '';
+  // The thread's own account first: it is the page or shop the buyer wrote
+  // to, and answering as anyone else is the tenancy leak this file opens by
+  // warning about. `payload.account_id` is the fallback for a chase, which
+  // names the shop the order was placed on.
+  const accountId = conversation?.account_id ?? payload.account_id ?? null;
   const report = (result) => ctx.recordSentMessage({
     conversationId,
     approvalId: approval.id,
@@ -918,7 +937,7 @@ async function sendChatReply(ctx, { approval, payload, conversation }) {
 
   try {
     if (channel === 'meta_dm' || channel === 'instagram_dm') {
-      const credentials = await ctx.credentialsFor(conversation?.account_id);
+      const credentials = await ctx.credentialsFor(accountId);
       const out = await sendMetaDirectMessage({ credentials, conversation, text });
       await report(out);
       return { ok: true, results: [out] };
@@ -938,7 +957,6 @@ async function sendChatReply(ctx, { approval, payload, conversation }) {
       tiktok_dm: sendTikTokChat,
     }[channel];
     if (marketplaceChat) {
-      const accountId = conversation?.account_id ?? payload.account_id;
       const credentials = await ctx.credentialsFor(accountId);
       const account = await ctx.accountFor(accountId);
       const out = await marketplaceChat({ credentials, account, conversation, text });
@@ -971,6 +989,10 @@ async function sendPost(ctx, { payload, post }) {
   const approved = { ...post, body: payload?.draft ?? post.body };
 
   const results = [];
+  // What the platform took, waiting to be written down. Reporting is a
+  // separate step from sending so a database that blinks cannot be recorded
+  // as a platform that refused.
+  const sent = [];
   for (const target of pending) {
     // An id means the platform already holds this copy, so this is an edit —
     // the same test the workflow makes. Going by the pending state instead
@@ -1001,12 +1023,13 @@ async function sendPost(ctx, { payload, post }) {
       const account = await ctx.accountFor(target.account_id);
       const out = await send({ credentials, account, post: approved, target });
 
-      await ctx.recordPostTarget({
-        postId: post.id,
-        accountId: target.account_id,
-        state: 'PUBLISHED',
-        externalId: out.external_id,
-      });
+      // The platform has it. From here a failure is ours, not the platform's,
+      // and the two must not be confused: writing FAILED now would lose the
+      // id that came back, and because create-or-edit is decided by
+      // `external_id`, the next publish would put a *second* copy on the page.
+      // Left pending it reads "sending", which is the honest answer — the send
+      // happened and we could not write it down.
+      sent.push({ target, out });
       results.push({ account_id: target.account_id, platform: target.platform, ...out });
     } catch (err) {
       const error = err instanceof SendFailed ? err.message : `could not send: ${err.message}`;
@@ -1017,6 +1040,24 @@ async function sendPost(ctx, { payload, post }) {
         error,
       }).catch(() => {});
       results.push({ account_id: target.account_id, platform: target.platform, error });
+    }
+  }
+
+  for (const { target, out } of sent) {
+    try {
+      await ctx.recordPostTarget({
+        postId: post.id,
+        accountId: target.account_id,
+        state: 'PUBLISHED',
+        externalId: out.external_id,
+      });
+    } catch (err) {
+      // Say it on the result rather than on the row: the copy is live, and
+      // the row staying PUBLISH_PENDING is what stops a retry duplicating it.
+      const where = results.find((r) => r.account_id === target.account_id);
+      if (where) where.unrecorded = `${target.platform} took it (${out.external_id ?? 'no id'})`
+        + `, but writing that down failed: ${err.message}`;
+      console.error('[send] post went out but could not be recorded:', err.message);
     }
   }
   return { ok: results.some((r) => !r.error), results };
@@ -1048,6 +1089,11 @@ async function sendListings(ctx, { payload, product, action }) {
   const settled = { delist: 'NOT_LISTED', hide: 'HIDDEN', show: 'LISTED', list: 'LISTED' }[action];
 
   const results = [];
+  // Taken by the marketplace, not yet written down. Separate from the send
+  // for the same reason as in sendPost, and it matters most on a delist: the
+  // listing is already gone from the shop, so recording FAILED there would
+  // block the pending product delete over a database error.
+  const done = [];
   for (const listing of pending) {
     try {
       const send = pickListingSender(listing.platform, action);
@@ -1055,13 +1101,7 @@ async function sendListings(ctx, { payload, product, action }) {
       const account = await ctx.accountFor(listing.account_id);
       const out = await send({ credentials, account, product, listing, hidden: action === 'hide' });
 
-      await ctx.recordProductListing({
-        productId: product.id,
-        accountId: listing.account_id,
-        state: settled,
-        externalId: delisting ? null : out.external_id,
-        delisting,
-      });
+      done.push({ listing, out });
       results.push({ account_id: listing.account_id, platform: listing.platform, ...out });
     } catch (err) {
       const error = err instanceof SendFailed ? err.message : `could not send: ${err.message}`;
@@ -1073,6 +1113,23 @@ async function sendListings(ctx, { payload, product, action }) {
         delisting,
       }).catch(() => {});
       results.push({ account_id: listing.account_id, platform: listing.platform, error });
+    }
+  }
+
+  for (const { listing, out } of done) {
+    try {
+      await ctx.recordProductListing({
+        productId: product.id,
+        accountId: listing.account_id,
+        state: settled,
+        externalId: delisting ? null : out.external_id,
+        delisting,
+      });
+    } catch (err) {
+      const where = results.find((r) => r.account_id === listing.account_id);
+      if (where) where.unrecorded = `${listing.platform} did it, but writing that `
+        + `down failed: ${err.message}`;
+      console.error('[send] listing changed but could not be recorded:', err.message);
     }
   }
   return { ok: results.some((r) => !r.error), results };

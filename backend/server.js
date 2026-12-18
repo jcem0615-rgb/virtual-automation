@@ -2599,44 +2599,77 @@ app.post('/api/products/:id/publish', wrap(async (req, res) => {
 // their rows back; everything else falls through to the dispatch workflow,
 // which routes by `channel`.
 
-const postRollback = (postId, failed) => tx(async (client) => {
+/**
+ * A rollback puts back the copies *this* approval took, and no others.
+ *
+ * Two approvals can be in flight against one post or one product at the same
+ * time — edit this page while that one waits, hide this shop while an edit
+ * waits on the other — so a rollback keyed on the post or the product alone
+ * reaches into work it does not own. It would hand the second approval's rows
+ * to the first approval's verb, and then leave the second with nothing pending
+ * so its own send quietly does nothing at all. `accountIds` is the same list
+ * `approvalCovers()` reads in the senders and `One Item Per Account` reads in
+ * the workflows: the copies the approval named. Null means every pending copy,
+ * for rows filed before a kind named them.
+ */
+const scopedTo = (accountIds) => (Array.isArray(accountIds) && accountIds.length
+  ? { sql: ' AND account_id = ANY($4::uuid[])', params: [accountIds] }
+  : { sql: '', params: [null] });
+
+const postRollback = (postId, failed, accountIds = null) => tx(async (client) => {
+  const only = scopedTo(accountIds);
   // An edit that was chasing a live post leaves it live; one that had not
   // gone out yet goes back to not published.
   await client.query(
     `UPDATE social_post_targets SET state = $2, last_error = $3
-      WHERE post_id = $1 AND state = 'UPDATE_PENDING'`,
-    [postId, failed ? 'FAILED' : 'PUBLISHED', failed ?? null]);
+      WHERE post_id = $1 AND state = 'UPDATE_PENDING'${only.sql}`,
+    [postId, failed ? 'FAILED' : 'PUBLISHED', failed ?? null, ...only.params]);
   await client.query(
     `UPDATE social_post_targets SET state = $2, last_error = $3
-      WHERE post_id = $1 AND state = 'PUBLISH_PENDING'`,
-    [postId, failed ? 'FAILED' : 'NOT_PUBLISHED', failed ?? null]);
+      WHERE post_id = $1 AND state = 'PUBLISH_PENDING'${only.sql}`,
+    [postId, failed ? 'FAILED' : 'NOT_PUBLISHED', failed ?? null, ...only.params]);
   await client.query(
     `UPDATE social_posts SET status = CASE
          WHEN EXISTS (SELECT 1 FROM social_post_targets
                        WHERE post_id = $1 AND state = 'PUBLISHED')
          THEN 'PUBLISHED' ELSE 'DRAFT' END
-      WHERE id = $1`, [postId]);
+      WHERE id = $1 AND NOT EXISTS (
+        SELECT 1 FROM social_post_targets
+         WHERE post_id = $1 AND state IN ('UPDATE_PENDING', 'PUBLISH_PENDING'))`,
+    [postId]);
 });
 
-const productRollback = (productId, failed) => tx(async (client) => {
+const productRollback = (productId, failed, accountIds = null) => tx(async (client) => {
+  const only = scopedTo(accountIds);
   await client.query(
     `UPDATE product_listings SET state = $2, last_error = $3
-      WHERE product_id = $1 AND state = 'UPDATE_PENDING'`,
-    [productId, failed ? 'FAILED' : 'LISTED', failed ?? null]);
+      WHERE product_id = $1 AND state = 'UPDATE_PENDING'${only.sql}`,
+    [productId, failed ? 'FAILED' : 'LISTED', failed ?? null, ...only.params]);
   await client.query(
     `UPDATE product_listings SET state = $2, last_error = $3
-      WHERE product_id = $1 AND state = 'PUBLISH_PENDING'`,
-    [productId, failed ? 'FAILED' : 'NOT_LISTED', failed ?? null]);
+      WHERE product_id = $1 AND state = 'PUBLISH_PENDING'${only.sql}`,
+    [productId, failed ? 'FAILED' : 'NOT_LISTED', failed ?? null, ...only.params]);
 });
+
+/** The copies an approval named, in the shape a rollback takes. */
+const namedAccounts = (payload) => {
+  const named = [
+    ...(payload?.targets ?? []).map((t) => t.account_id),
+    ...(payload?.account_ids ?? []),
+    ...(payload?.listings ?? []).map((l) => l.account_id),
+  ].filter(Boolean);
+  return named.length ? [...new Set(named)] : null;
+};
 
 for (const type of ['post_update', 'post_publish']) {
   registerApprovalType(type, {
     label: 'post sync',
     webhook: () => N8N_POST_SYNC_WEBHOOK_URL,
     enrich: async (payload) => ({ post: await readPost(payload.post_id) }),
-    onDispatchFailed: (payload, why) => postRollback(payload.post_id, why),
+    onDispatchFailed: (payload, why) =>
+      postRollback(payload.post_id, why, namedAccounts(payload)),
     onRejected: async (payload) => {
-      await postRollback(payload.post_id, null);
+      await postRollback(payload.post_id, null, namedAccounts(payload));
       return { post_update: 'discarded' };
     },
   });
@@ -2657,9 +2690,10 @@ registerApprovalType('post_promo', {
   label: 'post sync',
   webhook: () => N8N_POST_SYNC_WEBHOOK_URL,
   enrich: async (payload) => ({ post: await readPost(payload.post_id) }),
-  onDispatchFailed: (payload, why) => postRollback(payload.post_id, why),
+  onDispatchFailed: (payload, why) =>
+    postRollback(payload.post_id, why, namedAccounts(payload)),
   onRejected: async (payload, feedback) => {
-    await postRollback(payload.post_id, null);
+    await postRollback(payload.post_id, null, namedAccounts(payload));
     const again = await callWebhook(N8N_MARKETING_WEBHOOK_URL, {
       ...(payload.source ?? {}),
       feedback,
@@ -2681,21 +2715,52 @@ registerApprovalType('post_promo', {
  * visible while it is still hidden, and a turned-down *delist* would do the
  * same to a hidden listing it had pulled in.
  */
-const restoreListings = (payload, failed) => tx(async (client) => {
-  for (const row of payload.listings ?? []) {
-    await client.query(
-      `UPDATE product_listings SET state = $3, last_error = $4
-        WHERE product_id = $1 AND account_id = $2 AND state = 'UPDATE_PENDING'`,
-      [payload.product_id, row.account_id, failed ? 'FAILED' : row.was, failed ?? null]);
+const restoreListings = async (payload, failed) => {
+  // A row filed before `listings` existed carries only `account_ids`, and
+  // there is no recorded `was` to put it back to. Doing nothing at all would
+  // strand it in UPDATE_PENDING for ever — reading "· updating" on screen,
+  // refused by hide and by publish alike — so those fall back to the shared
+  // rollback they were filed under, scoped to the accounts they did name.
+  if (!(payload.listings ?? []).length) {
+    return productRollback(payload.product_id, failed, namedAccounts(payload));
   }
-});
+  return tx(async (client) => {
+    for (const row of payload.listings) {
+      await client.query(
+        `UPDATE product_listings SET state = $3, last_error = $4
+          WHERE product_id = $1 AND account_id = $2 AND state = 'UPDATE_PENDING'`,
+        [payload.product_id, row.account_id, failed ? 'FAILED' : row.was, failed ?? null]);
+    }
+  });
+};
+
+/**
+ * A workflow wins only where a workflow can do the job.
+ *
+ * `workflow_product_sync.json` creates and edits listings and does nothing
+ * else: its `One Item Per Account` node picks copies out of
+ * `payload.account_ids` and then sets `action` to `create` or `update` from
+ * whether the listing already has an id, never reading the `action` the
+ * backend sent. So handing it a delist gets the listing *re-pushed* instead
+ * of removed, and handing it a hide — whose payload names its copies in
+ * `listings`, not `account_ids` — gets no items at all, an empty 200, and
+ * rows left in UPDATE_PENDING for ever because nothing failed.
+ *
+ * Taking a listing down or out of sight is therefore not deferred to a
+ * webhook: it goes to `senders.js`, which implements both directions on all
+ * three marketplaces. This is the one place the usual order is reversed, and
+ * it is reversed on a fact about the shipped workflow rather than a
+ * preference — if a seller's own workflow grows a delist branch, this is the
+ * line to change.
+ */
+const SYNC_CANNOT = '';
 
 registerApprovalType('product_delist', {
   label: 'product sync',
-  webhook: () => N8N_PRODUCT_SYNC_WEBHOOK_URL,
+  webhook: () => SYNC_CANNOT,
   enrich: async (payload) => ({
     product: await readProduct(payload.product_id),
-    // The sync workflow needs telling this is a removal, not an edit.
+    // Kept for a seller who wires their own: this is a removal, not an edit.
     action: 'delist',
   }),
   onDispatchFailed: (payload, why) => restoreListings(payload, why),
@@ -2707,7 +2772,7 @@ registerApprovalType('product_delist', {
 
 registerApprovalType('product_hide', {
   label: 'product sync',
-  webhook: () => N8N_PRODUCT_SYNC_WEBHOOK_URL,
+  webhook: () => SYNC_CANNOT,
   enrich: async (payload) => ({
     product: await readProduct(payload.product_id),
     action: payload.hidden === false ? 'show' : 'hide',
@@ -2724,9 +2789,10 @@ for (const type of ['product_publish', 'product_update']) {
     label: 'product sync',
     webhook: () => N8N_PRODUCT_SYNC_WEBHOOK_URL,
     enrich: async (payload) => ({ product: await readProduct(payload.product_id) }),
-    onDispatchFailed: (payload, why) => productRollback(payload.product_id, why),
+    onDispatchFailed: (payload, why) =>
+      productRollback(payload.product_id, why, namedAccounts(payload)),
     onRejected: async (payload) => {
-      await productRollback(payload.product_id, null);
+      await productRollback(payload.product_id, null, namedAccounts(payload));
       return { product_update: 'discarded' };
     },
   });
@@ -3769,7 +3835,14 @@ const moduleContext = {
   q, tx, wrap, HttpError, assertUuid, businessClause, scopeFor, requireOwner,
   assertInScope, logAction, settleAgent, deskFor, requireUser,
   registerApprovalType, internalGate, callWebhook, dispatchApproval,
-  chatWebhookUrl: () => N8N_CHAT_WEBHOOK_URL || N8N_DISPATCH_WEBHOOK_URL,
+  // No fallback to the dispatch workflow on purpose.
+  // `workflow_approval_dispatch.json` has no `chat_reply` branch — a channel
+  // it does not route falls through to a no-op — so sending an inbox reply
+  // there answered 200, cleared nothing, and left the buyer unanswered with
+  // the thread stuck on AWAITING_APPROVAL and no failure recorded anywhere.
+  // Unset now means the senders in this process, which cover every one of
+  // the six channels, which is also what preflight promises.
+  chatWebhookUrl: () => N8N_CHAT_WEBHOOK_URL,
   orderSyncWebhookUrl: () => N8N_PRODUCT_SYNC_WEBHOOK_URL,
   liveWebhookUrl: () => N8N_LIVE_WEBHOOK_URL || N8N_DISPATCH_WEBHOOK_URL,
 };

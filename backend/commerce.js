@@ -331,8 +331,56 @@ export function registerCommerce(app, ctx) {
   // A reply to a buyer and a nudge about an unpaid order are both messages to
   // a customer, so both are filed and neither is sent here.
 
-  const closeConversation = (conversationId, status) => q(
-    `UPDATE conversations SET status = $2 WHERE id = $1`, [conversationId, status]);
+  /**
+   * Hand a thread back to the queue after a reply to it was turned down or
+   * never taken. Only a thread this approval actually claimed: a chase now
+   * carries the buyer's thread so it has somewhere to go out, but it never
+   * put that thread into AWAITING_APPROVAL, so turning the chase down must
+   * not reopen a conversation somebody has already answered.
+   */
+  const reopenConversation = (conversationId) => q(
+    `UPDATE conversations SET status = 'OPEN'
+      WHERE id = $1 AND status = 'AWAITING_APPROVAL'`, [conversationId]);
+
+  /**
+   * The thread a chase about this order can actually be sent in.
+   *
+   * None of these marketplaces lets a seller start a conversation: a reply
+   * needs a thread the buyer already opened — Shopee wants the buyer's id,
+   * Lazada a session id, TikTok Shop a conversation id — and an order row
+   * carries none of the three. So a chase is addressed to the buyer's
+   * existing thread on the same shop: the one about this order first, then
+   * the most recent one from that buyer. Without one there is nothing to
+   * reply into, and the chase says so instead of looking sent.
+   */
+  async function chaseThread(order) {
+    if (!order.account_id) return null;
+    const { rows } = await q(
+      // NULLS LAST is load-bearing: `order_id = $3` is NULL for a thread with
+      // no order on it, and a plain DESC puts NULLs first — so an older
+      // conversation from the same buyer would outrank the thread that is
+      // actually about this order, which is the one the chase belongs in.
+      `SELECT id, channel FROM conversations
+        WHERE business_id = $1 AND account_id = $2
+          AND (order_id = $3 OR buyer_name = $4)
+        ORDER BY (order_id = $3) DESC NULLS LAST, last_message_at DESC
+        LIMIT 1`,
+      [order.business_id, order.account_id, order.id, order.buyer_name]);
+    return rows[0] ?? null;
+  }
+
+  /**
+   * What a chase's channel is called. It has to be one of CHANNELS, because
+   * that is what every sender and every rule keys off: `tiktok_chat` matched
+   * nothing anywhere, so a TikTok chase could not be routed even once it had
+   * a thread.
+   */
+  const CHASE_CHANNEL = {
+    shopee: 'shopee_chat', lazada: 'lazada_chat', tiktok: 'tiktok_dm',
+    facebook: 'meta_dm', instagram: 'instagram_dm',
+  };
+  const chaseChannel = (order, thread) =>
+    thread?.channel ?? CHASE_CHANNEL[order.account_platform] ?? 'email';
 
   for (const type of ['chat_reply', 'payment_chase']) {
     registerApprovalType(type, {
@@ -344,10 +392,10 @@ export function registerCommerce(app, ctx) {
         order: payload.order_id ? await readOrder(payload.order_id) : null,
       }),
       onDispatchFailed: async (payload) => {
-        if (payload.conversation_id) await closeConversation(payload.conversation_id, 'OPEN');
+        if (payload.conversation_id) await reopenConversation(payload.conversation_id);
       },
       onRejected: async (payload) => {
-        if (payload.conversation_id) await closeConversation(payload.conversation_id, 'OPEN');
+        if (payload.conversation_id) await reopenConversation(payload.conversation_id);
         return { reply: 'discarded' };
       },
     });
@@ -582,6 +630,7 @@ export function registerCommerce(app, ctx) {
         new Date(order.placed_at).getTime() + rule.cancel_unpaid_after_minutes * 60000,
       ).toISOString().slice(0, 16).replace('T', ' ')} and then release the stock.`;
 
+    const thread = await chaseThread(order);
     const approval = await tx(async (client) => {
       const { rows } = await client.query(
         `INSERT INTO approvals (business_id, agent_id, payload_json)
@@ -590,10 +639,12 @@ export function registerCommerce(app, ctx) {
           type: 'payment_chase',
           title: `Chase unpaid order ${order.order_no ?? order.external_id}`,
           draft,
-          channel: order.account_platform ? `${order.account_platform}_chat` : 'email',
+          channel: chaseChannel(order, thread),
           recipient: order.buyer_name,
           order_id: order.id,
           account_id: order.account_id,
+          // The thread it goes out in, when the buyer has one on this shop.
+          conversation_id: thread?.id ?? null,
           source: { order_id: order.id, requested_by: req.user.email },
         })],
       );
@@ -1073,7 +1124,7 @@ export function registerCommerce(app, ctx) {
                                      externalId = null, failed = null, sentAt = null,
                                      actor = 'n8n' }) {
     const { rows: checked } = await q(
-      `SELECT c.id, c.business_id, a.status AS approval_status,
+      `SELECT c.id, c.business_id, a.agent_id, a.status AS approval_status,
               a.resolved_by, a.resolved_by_user_id
          FROM conversations c
          JOIN approvals a ON a.id = $2 AND a.business_id = c.business_id
@@ -1102,11 +1153,17 @@ export function registerCommerce(app, ctx) {
       await client.query(
         `UPDATE conversations SET status = $2, last_message_at = now() WHERE id = $1`,
         [conversationId, failed ? 'OPEN' : 'ANSWERED']);
-      // PAUSED always wins, so the desk is only let go if it is not paused.
-      await client.query(
-        `UPDATE agents SET status = 'IDLE', last_message = $2
-          WHERE business_id = $1 AND department = 'CRM' AND status <> 'PAUSED'`,
-        [row.business_id, failed ? 'Reply could not be sent' : 'Reply sent']);
+      // The desk this approval was filed on, not whichever desk happens to be
+      // CRM. A chase goes out in the buyer's thread but belongs to Payments,
+      // and letting that release the CRM desk would knock a desk that is
+      // mid-draft on something else back to IDLE. PAUSED always wins, so the
+      // desk is only let go if it is not paused.
+      if (row.agent_id) {
+        await client.query(
+          `UPDATE agents SET status = 'IDLE', last_message = $2
+            WHERE id = $1 AND status <> 'PAUSED'`,
+          [row.agent_id, failed ? 'Reply could not be sent' : 'Reply sent']);
+      }
       await logAction(client, {
         businessId: row.business_id,
         approvalId,
@@ -1440,6 +1497,7 @@ export function registerCommerce(app, ctx) {
          + (order.checkout_url ? `You can pay here: ${order.checkout_url}. ` : '')
          + `We will hold it a little longer and then release the stock.`;
 
+    const thread = await chaseThread(order);
     const approval = await tx(async (client) => {
       const { rows } = await client.query(
         `INSERT INTO approvals (business_id, agent_id, payload_json)
@@ -1448,10 +1506,11 @@ export function registerCommerce(app, ctx) {
           type: 'payment_chase',
           title: `Chase unpaid order ${order.order_no ?? order.external_id}`,
           draft,
-          channel: order.account_platform ? `${order.account_platform}_chat` : 'email',
+          channel: chaseChannel(order, thread),
           recipient: order.buyer_name,
           order_id: order.id,
           account_id: order.account_id,
+          conversation_id: thread?.id ?? null,
           source: { order_id: order.id, requested_by: 'n8n' },
         })],
       );

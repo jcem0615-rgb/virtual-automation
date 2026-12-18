@@ -276,6 +276,23 @@ the realtime path depends on triggers.
   from what the workflow claimed. A workflow does not get to say a reply was reviewed. The
   inbox prints the difference under every outbound line, and the run of them in one thread
   is what `max_in_a_row` counts back over, stopping at the first one a person sent.
+  `recordSentMessage()` also releases **the desk the approval was filed on**, read off the
+  row, not whichever desk happens to be CRM: a chase belongs to Payments, and releasing CRM
+  for it would knock a desk that is mid-draft on something else back to IDLE.
+- **A chase goes out in a thread the buyer opened, or it says it cannot.** None of these
+  marketplaces lets a seller *start* a conversation — Shopee wants the buyer's id, Lazada a
+  session id, TikTok Shop a conversation id — and an order row carries none of the three.
+  So `chaseThread()` addresses a `payment_chase` to the buyer's existing thread on the same
+  shop (the one about this order first, then their most recent; `NULLS LAST` is
+  load-bearing, or a thread with no order on it outranks the one that is about this order),
+  and `chaseChannel()` names it with a channel out of `CHANNELS` — it used to build
+  `${platform}_chat`, so every TikTok chase said `tiktok_chat`, which matches nothing
+  anywhere. With no thread the sender refuses by name, saying which buyer and which shop,
+  rather than falling through to "nothing here knows how to send on shopee_chat", which
+  reads like a missing sender rather than a missing conversation. A chase carries a thread
+  it did not claim, so turning one down goes through `reopenConversation()`, which only
+  moves a conversation that is still `AWAITING_APPROVAL` — a rejected chase must not reopen
+  a thread somebody has already answered.
 - **The desk does not lie about being a desk.** The CRM prompt forbids claiming to be an
   AI *and* claiming to be a human, and `bot`, `robot`, `automated` and `human` are in the
   default `escalate_words` — so a buyer who asks who they are talking to gets a person
@@ -471,6 +488,22 @@ the realtime path depends on triggers.
   `sendInProcess()`. A seller who has customised `workflow_approval_dispatch.json`
   must keep getting it; these senders are the default for a deployment with
   nowhere to run n8n, not a replacement for one that has it.
+  **A workflow wins only where a workflow can do the job**, and two kinds are
+  the exception, both registered with `webhook: () => SYNC_CANNOT`.
+  `workflow_product_sync.json` creates and edits listings and does nothing
+  else: `One Item Per Account` picks its copies out of `payload.account_ids`
+  and then sets `action` to `create` or `update` from whether the listing
+  already has an id, never reading the action the backend sent. So a
+  `product_delist` sent there comes back as an *edit* — the listing re-pushed
+  rather than removed — and a `product_hide`, which names its copies in
+  `listings`, yields no items at all: an empty 200, nothing failed, and every
+  row left on `UPDATE_PENDING` for ever. Hiding and delisting therefore always
+  run in this process. That is settled on a fact about the shipped workflow,
+  not a preference: give it a delist branch and this is the line to change.
+  For the same reason `chatWebhookUrl()` no longer falls back to
+  `N8N_DISPATCH_WEBHOOK_URL` — the dispatch workflow has no `chat_reply`
+  branch, so that fallback answered 200 and left the buyer unanswered with the
+  thread on `AWAITING_APPROVAL` and no failure written down anywhere.
   The three rules the workflows hold, this holds. **Every sender reads the
   credentials of the account it is sending as** — `credentialsForAccount()`,
   which is `GET /api/internal/accounts/:id/credentials` without the HTTP: the
@@ -481,6 +514,17 @@ the realtime path depends on triggers.
   on. **Which copy a result belongs to comes from the item that went in** —
   `sendPost()` and `sendListings()` walk the copies that were pending when
   they started, so two pages on one platform are two results.
+  **A failure of ours is not a refusal of theirs.** Both senders do the
+  platform calls first and write the results down afterwards, in a second
+  loop. Recording a success inside the same `try` meant a database that
+  blinked after the platform had taken the post was caught by the handler that
+  writes `FAILED` — and since that write passes no `external_id`, and
+  create-or-edit is decided by `external_id`, the next publish put a *second*
+  copy on the page. A copy left `PUBLISH_PENDING` reads "sending", which is
+  the honest answer when the send happened and we could not write it down; the
+  result carries `unrecorded` saying so. On a delist it matters more: the
+  listing is already gone from the shop, and `FAILED` there would block the
+  pending product delete over a database error.
   What is here: every channel this app has. Messenger and Instagram DMs,
   Facebook posts (`/photos` with a picture, `/feed` without), Instagram posts
   (container then publish, and a container the platform refused is never
@@ -608,6 +652,20 @@ the realtime path depends on triggers.
   row out of some other state: a rejected *show* would claim a listing is
   visible while it is still hidden, and a rejected *delist* would do the same
   to the hidden listing it had pulled in. There is a test for each.
+  A payload with no `listings` is a row filed before the key existed, and
+  there is no recorded `was` for it — so it falls back to `productRollback()`
+  under the accounts it did name, rather than quietly restoring nothing and
+  stranding every copy on `UPDATE_PENDING` for ever.
+- **A rollback puts back the copies this approval took, and no others.**
+  `postRollback()` and `productRollback()` both take the account ids the
+  approval named (`namedAccounts()`, the same list `approvalCovers()` reads),
+  because two approvals can be in flight against one post or one product at
+  once. Keyed on the post or the product alone, rejecting an edit on one shop
+  sent another approval's in-flight hide back to `LISTED`: the dashboard then
+  said on sale while the shop had it hidden, and the hide's own send found
+  nothing pending and reported success having done nothing. `postRollback()`
+  also leaves `social_posts.status` alone while any copy is still pending, for
+  the same reason — one approval's no does not settle another's post.
 - **On Lazada, hiding and showing are two different endpoints.** Lazada
   publishes `/product/deactivate` and no `/product/activate`, so the two
   directions cannot be symmetrical. Hiding is `/product/deactivate`, which is
@@ -938,9 +996,27 @@ deployment change; it is faster than finding out from a customer.
   three variables. There is still no mail sending anywhere else in the stack.
 - `workflow_approval_dispatch.json` has real Meta and Shopee senders; the email branch is
   still a placeholder node, and a channel it does not route falls through to a no-op. An
-  inbox reply does not come here at all — it goes to `N8N_CHAT_WEBHOOK_URL`. Its
-  `messenger_reply` kind is now only reached by rows filed before Messenger moved into the
-  inbox; new ones are `chat_reply`.
+  inbox reply does not come here at all — it goes to `N8N_CHAT_WEBHOOK_URL`, and with that
+  unset to the senders in this process, never here. Its `messenger_reply` kind is now only
+  reached by rows filed before Messenger moved into the inbox; new ones are `chat_reply`.
+- A chase cannot reach a buyer who has never written. `chaseThread()` finds a thread or
+  there is none, and with none the approved chase is recorded unsent, naming the buyer and
+  the shop. That is the honest answer — the marketplaces have no API for opening a
+  conversation — but it means the unpaid round can file chases that can never go out, and
+  nothing warns the seller at filing time. Refusing in the route would need the same lookup
+  twice; whether an unsendable chase is still worth filing (somebody may chase by phone) is
+  a product decision.
+- A send that the platform took but this process could not write down leaves the copy on
+  `PUBLISH_PENDING` or `UPDATE_PENDING`, reading "sending" with `unrecorded` on the
+  dispatch result and a line in the log. That is deliberate — the alternative duplicates
+  the post — but nothing reconciles it afterwards, so the row stays there until somebody
+  looks. A reconcile would mean asking each platform what it holds.
+- `workflow_product_sync.json` still only creates and edits listings. Hiding and delisting
+  go in-process on every deployment because of that (see the rule above), so a seller who
+  wants those in n8n needs branches the shipped workflow does not have: a Switch on
+  `body.action` ahead of `One Item Per Account`, which would also have to read its copies
+  from `payload.listings` as well as `payload.account_ids`. Until then the `action` the
+  backend sends is only of use to a workflow somebody has written themselves.
 - Auto-reply is screened, not understood. `screenReply()` reads words, not meaning: a
   buyer who is furious in words none of the lists contain gets an automatic answer, and a
   reply saying "no discounts po" is held because it contains "discount". The first is the
