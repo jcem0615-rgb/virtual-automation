@@ -31,7 +31,9 @@ function usage(message) {
     --email     <email>        required
     --name      <display name> defaults to the part before the @
     --password  <password>     at least 10 characters; generated if omitted
-    --business  <code|uuid>    repeatable; use --business NONE for no access
+    --business  <code|uuid>    repeatable; required unless --platform-owner.
+                               --business NONE for no access at all, or
+                               --business ALL for every existing floor
     --role      owner|reviewer defaults to reviewer
     --platform-owner           runs the deployment: can open and watch
                                businesses, but is a member of none of them
@@ -42,6 +44,14 @@ function usage(message) {
 if (values.help) usage();
 if (!values.email) usage('--email is required.');
 if (!['owner', 'reviewer'].includes(values.role)) usage('--role must be owner or reviewer.');
+// Naming the floors is not optional any more. Left out, this used to grant the
+// role on *every* business that existed — so one forgotten flag turned a new
+// reviewer into an owner of every floor on the deployment, silently, and the
+// only sign of it was a longer list in the portal. ALL still does that, but
+// only when somebody types it.
+if (!values.business?.length && !values['platform-owner']) {
+  usage('--business is required: a code, NONE for no access, or ALL for every floor.');
+}
 
 const password = values.password ?? crypto.randomBytes(12).toString('base64url');
 const generated = !values.password;
@@ -73,20 +83,22 @@ try {
   // Resolve the business codes (or uuids) the account should see. A platform
   // operator defaults to none: watching every floor is not the same as being
   // able to read one.
-  const noAccess = values.business?.length === 1 && values.business[0].toUpperCase() === 'NONE';
+  const only = values.business?.length === 1 ? values.business[0].toUpperCase() : null;
+  const noAccess = only === 'NONE';
+  const everyFloor = only === 'ALL';
   const { rows: businesses } = noAccess || (values['platform-owner'] && !values.business?.length)
     ? { rows: [] }
-    : values.business?.length
-    ? await q(
+    : everyFloor
+    ? await q('SELECT id, code, name FROM businesses ORDER BY name')
+    : await q(
         `SELECT id, code, name FROM businesses
           WHERE code = ANY($1::text[])
              OR id::text = ANY($1::text[])
           ORDER BY name`,
         [values.business],
-      )
-    : await q('SELECT id, code, name FROM businesses ORDER BY name');
+      );
 
-  if (!businesses.length && !values['platform-owner']) {
+  if (!businesses.length && !values['platform-owner'] && !noAccess) {
     console.error('\n  No businesses matched. The account exists but can see nothing yet.');
   }
   for (const business of businesses) {

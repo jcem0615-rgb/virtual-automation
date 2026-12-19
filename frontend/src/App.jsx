@@ -13,6 +13,7 @@ import { io } from 'socket.io-client';
 import { api, Unauthorized } from './api.js';
 import VirtualOfficeCanvas from './components/VirtualOfficeCanvas.jsx';
 import ApprovalModal from './components/ApprovalModal.jsx';
+import BusinessProfile from './components/BusinessProfile.jsx';
 import Login from './Login.jsx';
 import ControlRoom from './ControlRoom.jsx';
 import PostsPanel from './components/PostsPanel.jsx';
@@ -24,7 +25,6 @@ import MemoryPanel from './components/MemoryPanel.jsx';
 import SubscriptionCard from './components/SubscriptionCard.jsx';
 import SalesPanel from './components/SalesPanel.jsx';
 import LivePanel from './components/LivePanel.jsx';
-import NewOfficeDialog from './components/NewOfficeDialog.jsx';
 import DesksPanel from './components/DesksPanel.jsx';
 
 // Realtime off is for a host that cannot keep a process alive. The socket is
@@ -73,7 +73,6 @@ export default function App() {
   const [connection, setConnection] = useState(REALTIME ? 'connecting' : 'polling');
   const [selectedAgentId, setSelectedAgentId] = useState(null);
   const [error, setError] = useState(null);
-  const [opening, setOpening] = useState(false);
   // On a phone the dashboard is a set of tabs rather than one long scroll:
   // the queue is what the app is for, so that is where it opens.
   const [tab, setTab] = useState('queue');
@@ -219,8 +218,6 @@ export default function App() {
     return map;
   }, [approvals]);
 
-  // Owning a floor anywhere is what lets this account open another one.
-  const ownsSomething = businesses.some((b) => (user?.roles?.[b.id] ?? b.role) === 'owner');
   const isOwnerHere = businessId !== 'all'
     && (user?.roles?.[businessId] ?? null) === 'owner';
 
@@ -323,9 +320,6 @@ export default function App() {
               id="biz"
               value={businessId}
               onChange={(e) => {
-                // Opening an office is not a filter, so it is handled here and
-                // the dropdown snaps back to whatever was showing.
-                if (e.target.value === '__new') { setOpening(true); return; }
                 setSelectedAgentId(null);
                 setBusinessId(e.target.value);
               }}
@@ -335,9 +329,6 @@ export default function App() {
               {businesses.map((b) => (
                 <option key={b.id} value={b.id}>{b.name}</option>
               ))}
-              {/* An owner of one office can start another: a different line of
-                  business, its own floor, its own data. */}
-              {ownsSomething && <option value="__new">+ Open another office…</option>}
             </select>
           </label>
 
@@ -394,6 +385,12 @@ export default function App() {
       >
         <section className="min-w-0 space-y-4">
           <div className={`min-w-0 space-y-2 ${onTab('floor')}`}>
+            {/* Whose floor this is: the name, the trade it was opened for and
+                who answers for it. Only when one office is showing — on the
+                all-businesses view there is no single profile to print. */}
+            {businessId !== 'all' && (
+              <BusinessProfile business={businesses.find((b) => b.id === businessId) ?? null} />
+            )}
             {businessId === 'all' && businesses.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-slate-500">Floor</span>
@@ -619,26 +616,6 @@ export default function App() {
           })}
         </div>
       </nav>
-
-      {opening && (
-        <NewOfficeDialog
-          onClose={() => setOpening(false)}
-          onOpened={(business) => {
-            setOpening(false);
-            // REST picks the new floor up straight away, but the socket joined
-            // its rooms when it connected and knows nothing of it — so it is
-            // reconnected rather than left half-subscribed.
-            setBusinesses((current) => [...current, business]
-              .sort((a, b) => a.name.localeCompare(b.name)));
-            setSelectedAgentId(null);
-            setBusinessId(business.id);
-            socketRef.current?.disconnect();
-            socketRef.current?.connect();
-            api.me().then((me) => { setUser(me.user); setBusinesses(me.businesses); })
-              .catch(() => {});
-          }}
-        />
-      )}
 
       {selectedAgent && (
         <ApprovalModal

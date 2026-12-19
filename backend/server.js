@@ -474,15 +474,54 @@ async function openFloor(client, {
   return business;
 }
 
+/**
+ * Who owns a floor: the accounts holding `role = 'owner'` on it.
+ *
+ * A business has a name, a trade and a person answerable for it, and until
+ * now only the first two were ever on screen. This is not tenant content —
+ * it is who the account belongs to, which the operator already reads in full
+ * on `GET /api/platform/users` — so both the portal and the floor's own
+ * dashboard may show it. A deactivated account is left out: it cannot sign in,
+ * so naming it as the owner would point at a door that does not open.
+ */
+async function ownersOf(businessIds) {
+  if (!businessIds?.length) return {};
+  const { rows } = await q(
+    `SELECT ub.business_id, u.display_name, u.email
+       FROM user_businesses ub
+       JOIN users u ON u.id = ub.user_id
+      WHERE ub.role = 'owner' AND u.is_active
+        AND ub.business_id = ANY($1::uuid[])
+      ORDER BY u.created_at, u.email`,
+    [businessIds],
+  );
+  const byBusiness = {};
+  for (const row of rows) {
+    (byBusiness[row.business_id] ??= []).push({
+      name: row.display_name, email: row.email,
+    });
+  }
+  return byBusiness;
+}
+
 async function readBusinesses(user) {
   // The tenant key on this table is `id`, not `business_id`.
   const where = businessClause(user.businessIds ?? [], { column: 'id' });
   const { rows } = await q(
-    `SELECT id, code, name, business_type, timezone, currency FROM businesses
+    `SELECT id, code, name, business_type, timezone, currency, created_at
+       FROM businesses
       WHERE ${where.sql} AND is_active ORDER BY name`,
     where.params,
   );
-  return rows.map((b) => ({ ...b, role: roleFor(user, b.id) }));
+  const owners = await ownersOf(rows.map((b) => b.id));
+  // The label beside the key, so the dashboard and the portal print the same
+  // words for a trade rather than each keeping their own copy of the list.
+  return rows.map((b) => ({
+    ...b,
+    role: roleFor(user, b.id),
+    line: businessLine(b.business_type),
+    owners: owners[b.id] ?? [],
+  }));
 }
 
 // Everything below needs a session.
@@ -542,71 +581,24 @@ app.get('/api/subscription', wrap(async (req, res) => {
   });
 }));
 
-app.post('/api/businesses', wrap(async (req, res) => {
-  // Being an owner somewhere is what earns this. A reviewer cannot open a
-  // floor, and neither can the operator — holding no membership, it would be
-  // opening an office it could not then read.
-  const ownsSomething = (req.user.businessIds ?? [])
-    .some((id) => roleFor(req.user, id) === 'owner');
-  if (!ownsSomething) {
-    throw new HttpError(403, 'only the owner of an office can open another one');
-  }
-
-  const name = String(req.body?.name ?? '').trim();
-  if (name.length < 2) throw new HttpError(400, 'give the office a name');
-  if (name.length > 120) throw new HttpError(400, 'that name is too long');
-  const businessType = String(req.body?.business_type ?? 'general');
-  if (!BUSINESS_TYPES.includes(businessType)) throw new HttpError(400, 'unknown business line');
-  const timezone = String(req.body?.timezone ?? 'Asia/Manila');
-  const currency = String(req.body?.currency ?? 'PHP').toUpperCase();
-  if (!/^[A-Z]{3}$/.test(currency)) throw new HttpError(400, 'currency must be a 3-letter code');
-
-  const departments = await departmentsFrom(req.body);
-
-  // The code is derived rather than asked for; a clash just takes the next one.
-  let business = null;
-  let lastError = null;
-  for (let attempt = 0; attempt < 12 && !business; attempt += 1) {
-    const code = codeFromName(name, attempt);
-    try {
-      business = await tx(async (client) => {
-        const opened = await openFloor(client, {
-          code, name, businessType, timezone, currency,
-          createdBy: req.user.id, departments,
-        });
-        await client.query(
-          `INSERT INTO user_businesses (user_id, business_id, role)
-           VALUES ($1, $2, 'owner')
-           ON CONFLICT (user_id, business_id) DO UPDATE SET role = 'owner'`,
-          [req.user.id, opened.id],
-        );
-        await logAction(client, {
-          businessId: opened.id,
-          action: 'BUSINESS_OPENED',
-          actor: req.user.email,
-          actorUserId: req.user.id,
-          detail: { code: opened.code, business_type: businessType, name },
-        });
-        return opened;
-      });
-    } catch (err) {
-      if (err.code !== '23505') throw err;
-      lastError = err;
-    }
-  }
-  if (!business) {
-    throw new HttpError(409, 'could not find a free code for that name', { detail: lastError?.detail });
-  }
-
-  // REST picks the new floor up on the next request — scope is read from the
-  // database each time — but the socket joined its rooms when it connected
-  // and knows nothing of it, so the client is told to reconnect.
-  res.status(201).json({
-    ok: true,
-    business: { ...business, role: 'owner' },
-    line: businessLine(businessType),
-    reconnect: true,
-  });
+/**
+ * Opening a floor is the platform operator's, and nobody else's.
+ *
+ * This used to be a tenant route: any account that was an owner somewhere
+ * could start another office and was made its owner. That is self-service
+ * business creation, and on a platform whose whole shape is "one operator
+ * decides who gets a floor" it is the one hole in that — the operator would
+ * find floors they had never opened, for trades they had never agreed, each
+ * one billable and none of them theirs.
+ *
+ * The route stays rather than being deleted so an older dashboard gets a
+ * sentence it can show, instead of a 404 that reads like a broken build.
+ * `POST /api/platform/businesses` is where a floor is opened now, and it is
+ * behind `requirePlatformOwner` with everything else in the portal.
+ */
+app.post('/api/businesses', wrap(async () => {
+  throw new HttpError(403,
+    'only the platform operator opens an office — ask them to add it for you');
 }));
 
 /** The lines of business a floor can be opened for, for the picker. */
@@ -2854,6 +2846,12 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
        FROM subscriptions`,
   );
 
+  // Who answers for each floor. Account administration, not tenant content:
+  // the operator already reads every account and its grants in full on
+  // /api/platform/users, and a business with no owner on it is exactly the
+  // thing the operator needs to see — a floor nobody has been handed yet.
+  const owners = await ownersOf(businesses.map((b) => b.id));
+
   const byId = (rows) => Object.fromEntries(rows.map((r) => [r.business_id, r]));
   const countsById = byId(counts);
   const activityById = byId(activity);
@@ -2863,6 +2861,8 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
     businessTypes: BUSINESS_TYPES,
     businesses: businesses.map((b) => ({
       ...b,
+      line: businessLine(b.business_type),
+      owners: owners[b.id] ?? [],
       agent_count: Number(b.agent_count),
       member_count: Number(b.member_count),
       desks: desks.filter((d) => d.business_id === b.id)
@@ -2955,13 +2955,13 @@ app.patch('/api/platform/subscriptions/:businessId', wrap(async (req, res) => {
 
 /** Open a new floor: the business plus its nine desks, laid out as usual. */
 app.post('/api/platform/businesses', wrap(async (req, res) => {
-  const code = String(req.body?.code ?? '').trim().toUpperCase();
+  const given = String(req.body?.code ?? '').trim().toUpperCase();
   const name = String(req.body?.name ?? '').trim();
   const businessType = String(req.body?.business_type ?? 'general');
   const timezone = String(req.body?.timezone ?? 'Asia/Manila');
   const currency = String(req.body?.currency ?? 'PHP').toUpperCase();
 
-  if (!/^[A-Z][A-Z0-9_]{2,31}$/.test(code)) {
+  if (given && !/^[A-Z][A-Z0-9_]{2,31}$/.test(given)) {
     throw new HttpError(400, 'code must be 3-32 characters: A-Z, 0-9 and underscore');
   }
   if (name.length < 2) throw new HttpError(400, 'name is required');
@@ -2970,15 +2970,38 @@ app.post('/api/platform/businesses', wrap(async (req, res) => {
 
   const departments = await departmentsFrom(req.body);
 
-  const business = await tx((client) => openFloor(client, {
-    code, name, businessType, timezone, currency,
-    createdBy: req.user.id, departments,
-  })).catch((err) => {
-    if (err.code === '23505') throw new HttpError(409, `a business already uses the code ${code}`);
-    throw err;
-  });
+  // A code is optional now, because the desk picker that used to live on a
+  // business's own dashboard asks for a name and a trade and nothing else —
+  // it moved here when opening a floor became the operator's alone, and
+  // making the operator invent a code to use it would be a worse portal.
+  // Given one, it is used as given and a clash is a 409; left out, it is
+  // derived from the name and a clash just takes the next spelling.
+  let business = null;
+  let lastError = null;
+  for (let attempt = 0; attempt < (given ? 1 : 12) && !business; attempt += 1) {
+    const code = given || codeFromName(name, attempt);
+    try {
+      business = await tx((client) => openFloor(client, {
+        code, name, businessType, timezone, currency,
+        createdBy: req.user.id, departments,
+      }));
+    } catch (err) {
+      if (err.code !== '23505') throw err;
+      lastError = err;
+      if (given) throw new HttpError(409, `a business already uses the code ${given}`);
+    }
+  }
+  if (!business) {
+    throw new HttpError(409, 'could not find a free code for that name',
+      { detail: lastError?.detail });
+  }
 
-  res.status(201).json({ ok: true, business });
+  // The floor is opened with nobody on it, on purpose: the operator holds no
+  // membership anywhere, so there is no account to hand it to yet. Giving it
+  // an owner is the next step and its own deliberate act — POST
+  // /api/platform/users, which is the only route in the app that puts a
+  // person on a business.
+  res.status(201).json({ ok: true, business, line: businessLine(businessType) });
 }));
 
 /** Suspend or restore a floor. Suspended businesses disappear from their own
@@ -3013,10 +3036,25 @@ app.get('/api/platform/users', wrap(async (_req, res) => {
   res.json(rows);
 }));
 
+/**
+ * Put a person on a floor. The only route in the app that creates an account
+ * or grants anybody access to a business, and it is behind
+ * `requirePlatformOwner` with the rest of the portal — so inviting a business
+ * owner is the operator's act and nobody else's. There is no sign-up page, no
+ * tenant-side invite, and nothing here can set `is_platform_owner`: a second
+ * operator is refused by `users_single_platform_owner` even if some future
+ * route tried, and the way to move it is `scripts/transfer-owner.js`.
+ */
 app.post('/api/platform/users', wrap(async (req, res) => {
   const businessId = assertUuid(req.body?.business_id, 'business_id');
   const role = req.body?.role ?? 'owner';
   if (!['owner', 'reviewer'].includes(role)) throw new HttpError(400, 'role must be owner or reviewer');
+
+  // Checked before the account is made, or a business id that does not exist
+  // creates the user, fails the grant on the foreign key and answers 500 —
+  // leaving an account behind that nobody asked for and nobody can use.
+  const { rows: target } = await q('SELECT id, name FROM businesses WHERE id = $1', [businessId]);
+  if (!target[0]) throw new HttpError(404, 'business not found');
 
   // Generated here rather than chosen, so a password is never typed into the
   // portal and never travels in a request body.

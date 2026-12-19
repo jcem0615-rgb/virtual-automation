@@ -43,7 +43,8 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/InboxPanel.jsx` | Buyer conversations. No calls: these platforms have none. |
 | `frontend/src/components/SalesPanel.jsx` | Orders, the money behind them, and the floor's rules. |
 | `frontend/src/components/LivePanel.jsx` | The yellow basket, the monitor, live claims. |
-| `frontend/src/components/NewOfficeDialog.jsx` | Opening another floor for another trade. |
+| `frontend/src/components/NewOfficeDialog.jsx` | Opening a floor: the trade, its desks and their skills. Operator-only. |
+| `frontend/src/components/BusinessProfile.jsx` | Whose office this is: name, line of business, owner. |
 | `frontend/src/components/DesksPanel.jsx` | Which desks the floor has, and which it could have back. |
 | `frontend/src/components/NotesPanel.jsx` | The book: notes, minutes, handovers, the daily record. |
 | `frontend/src/components/MemoryPanel.jsx` | The server: what the desks have learnt, and the cap. |
@@ -75,6 +76,7 @@ docker compose exec ollama ollama pull llama3.1   # first run only
 docker compose logs -f backend
 
 # Accounts. Nobody can sign in until you make the first one.
+# --business is required: a code, NONE for no access, or ALL for every floor.
 docker compose exec backend node scripts/create-user.js \
   --email you@example.com --name "You" --business BIZ_ELEC --role owner
 
@@ -139,7 +141,26 @@ the realtime path depends on triggers.
 - **There is exactly one platform operator.** A partial unique index on
   `users (is_platform_owner) WHERE is_platform_owner` enforces it, `create-user.js`
   refuses a second with the current one's name, and `transfer-owner.js` moves it in one
-  transaction. Do not add a way to make more.
+  transaction. Do not add a way to make more. No route anywhere sets the flag: the
+  portal's own invite ignores an `is_platform_owner` in the body, and the index would
+  refuse it even if some future route tried.
+- **The operator opens every floor, and is the only one who puts a person on one.**
+  Two routes, both behind `requirePlatformOwner`, and nothing else in the app does
+  either job. `POST /api/platform/businesses` opens a floor — with its trade, its
+  desks, and *nobody on it*, because the operator holds no membership anywhere and so
+  has nobody to hand it to yet. `POST /api/platform/users` is the second step and the
+  only route in the app that creates an account or writes `user_businesses`; it
+  generates the password, returns it once, and 404s on a business that does not exist
+  rather than creating an account and stranding it on a foreign key. There is no
+  sign-up page and no tenant-side invite.
+  `POST /api/businesses` used to be the hole in that: any account that was an owner
+  somewhere could open another office and was made its owner, which is self-service
+  business creation on a platform whose whole shape is one operator deciding who gets a
+  floor. It now refuses with a sentence naming who to ask, rather than being deleted, so
+  an older dashboard shows something a person can act on instead of a bare 404. The desk
+  picker that lived on a business's dashboard moved to the portal with that change —
+  it is the only way to see what each desk would know before choosing it, and losing it
+  would have been the real cost of the fix.
 - **A post copy belongs to an account, not to a platform.** `social_post_targets` is keyed
   `(post_id, account_id)` for the same reason `product_listings` is keyed by account: a
   business can hold two Facebook pages or two Shopee shops, and a post on one is not a post
@@ -247,8 +268,11 @@ the realtime path depends on triggers.
   except `/api/health` and `/api/auth/*`. Sockets verify the same cookie in `io.use()`.
   A write also re-checks the business in its own `WHERE … AND business_id = ANY($n)`, so
   a stale scope cannot reach another tenant's row. Accounts come from
-  `scripts/create-user.js`; adding a sign-up route would be a product decision, not a
-  refactor.
+  `scripts/create-user.js` or the operator's portal; adding a sign-up route would be a
+  product decision, not a refactor. `--business` is required on the script now: left out
+  it used to grant the role on *every* business that existed, so one forgotten flag made
+  a new reviewer an owner of every floor, silently. `--business ALL` still does that,
+  when somebody types it.
 - **Nothing is dispatched without an approval row moving PENDING → APPROVED.** Resolution
   is a single guarded `UPDATE … WHERE status = 'PENDING'`, so double clicks and two
   reviewers cannot both win. This holds for an answer the CRM desk sends by itself too:
@@ -355,6 +379,20 @@ the realtime path depends on triggers.
   so `POST /api/agents` later gives back the desk that left rather than inventing one.
   The operator's overview counts and draws only desks with `removed_at IS NULL`, or a
   floor opened with seven would show eleven dots.
+- **A business has a name, a trade and somebody answerable for it.** All three are on
+  screen now, in both places: a profile card on the floor's own dashboard
+  (`BusinessProfile.jsx`, one office at a time — on the all-businesses view there is no
+  single profile to print) and the owner's name on each business row in the operator's
+  portal. `ownersOf()` is the one reader behind both, and it answers with the accounts
+  holding `role = 'owner'`, not with `created_by` — the operator opens a floor and hands
+  it over, so "created by" would name somebody who cannot even read it. A deactivated
+  account is left out, because naming it points at a door that does not open, and a floor
+  with nobody on it says "no owner yet" rather than printing a dash that reads like a
+  failed fetch — it is exactly what the operator needs to see. This is not tenant content:
+  it is who the account belongs to, which the operator already reads in full on
+  `GET /api/platform/users`. Both payloads also carry `line`, the trade's label and
+  blurb from `BUSINESS_LINES`, so the dashboard and the portal print the same words for
+  a trade instead of each keeping a copy of the list.
 - **A subscription is billing, and billing is not tenant content.** `subscriptions` is
   one row per business, created with the floor. Who may see it is the whole design:
   the **platform operator** sees and sets every floor's, because billing is their job
@@ -904,6 +942,15 @@ deployment change; it is faster than finding out from a customer.
   queue. Offline review would need the approvals cached, which is a product decision.
 - No password reset for the user: `scripts/reset-password.js` is the only route, and there
   is no email sending anywhere in the stack.
+- `NewOfficeDialog` still wears the dashboard's slate-and-sky palette inside the Control
+  Room's brown-and-gold one. It reads fine and works, but it is a visible seam where the
+  dialog moved; restyling it is a pass over one file and nothing else depends on it.
+- The portal can put a person on a floor and cannot take them off again. There is no
+  route that revokes a grant, changes somebody from owner to reviewer, deactivates an
+  account or moves a floor from one owner to another — `user_businesses` is written in
+  exactly one place and never deleted. Undoing any of it is psql today. The reads are
+  honest about the state (`ownership.mjs` covers a deactivated owner dropping out of the
+  profile), but the writes are one-way, and a seller who leaves is the obvious next task.
 - Inventory, HR, Admin, Logistics, Security and Production agents are seeded and
   rendered but have no n8n workflow of their own. Sales, CRM, Payments and Marketing do.
 - The marketing round runs at 09:00 and drafts one promo per floor. It does not know

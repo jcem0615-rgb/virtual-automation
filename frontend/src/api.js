@@ -161,12 +161,10 @@ export const api = {
   showProduct: (id) => request(`/api/products/${id}/show`, { method: 'POST' }),
   deleteProduct: (id) => request(`/api/products/${id}`, { method: 'DELETE' }),
 
-  // The lines a new office can be opened for, and opening one.
+  // The lines a floor can be opened for, and what each desk would know. Read
+  // by the operator's Open-a-floor dialog; opening one is
+  // `platform.addBusiness`, because only the operator may.
   businessLines: () => request('/api/business-lines'),
-  // `departments` is which desks the floor opens with. Leave it out and it
-  // gets all eleven, which is what opening a floor always did.
-  openOffice: (body) =>
-    request('/api/businesses', { method: 'POST', body: JSON.stringify(body) }),
 
   // What this floor pays. An owner's read: a reviewer gets 403 and another
   // floor gets 404. Read-only — the operator sets the figures.

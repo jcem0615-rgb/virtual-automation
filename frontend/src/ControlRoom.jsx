@@ -6,6 +6,7 @@
 // means watching the lights, not reading your customers' mail.
 import { useCallback, useEffect, useState } from 'react';
 import { api, Unauthorized } from './api.js';
+import NewOfficeDialog from './components/NewOfficeDialog.jsx';
 
 const TYPE_LABEL = {
   electrical: 'Electrical',
@@ -226,7 +227,7 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [newAccount, setNewAccount] = useState(null);
-  const [form, setForm] = useState({ code: '', name: '', business_type: 'general' });
+  const [opening, setOpening] = useState(false);
   const [accountForm, setAccountForm] = useState({ email: '', display_name: '', business_id: '', role: 'owner' });
 
   const load = useCallback(async () => {
@@ -248,21 +249,6 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
     const timer = setInterval(load, 15000);
     return () => clearInterval(timer);
   }, [load]);
-
-  const createBusiness = async (e) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await api.platform.addBusiness(form);
-      setForm({ code: '', name: '', business_type: 'general' });
-      await load();
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const createAccount = async (e) => {
     e.preventDefault();
@@ -372,7 +358,18 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
                   <div className="min-w-0">
                     <h3 className="truncate font-medium text-stone-100">{b.name}</h3>
                     <p className="font-mono text-xs text-stone-500">
-                      {b.code} · {TYPE_LABEL[b.business_type] ?? b.business_type} · {b.currency}
+                      {b.code} · {b.line?.label ?? TYPE_LABEL[b.business_type] ?? b.business_type}
+                      {' · '}{b.currency}
+                    </p>
+                    {/* Who answers for this floor. Account administration, not
+                        tenant content — the portal's promise is that it never
+                        shows a draft, a recipient or a customer's name, and a
+                        floor with nobody on it is exactly what the operator
+                        needs to see: one they opened and never handed over. */}
+                    <p className="mt-1 truncate text-xs text-stone-400">
+                      {(b.owners ?? []).length === 0
+                        ? <span className="text-amber-300/80">no owner yet</span>
+                        : b.owners.map((o) => o.name || o.email).join(', ')}
                     </p>
                   </div>
                   <DeskGrid desks={b.desks} />
@@ -420,57 +417,33 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
         </section>
 
         <section className="grid gap-4 lg:grid-cols-2">
-          <form onSubmit={createBusiness} className="space-y-3 rounded-xl border border-[#2a2622] bg-[#131010] p-4">
+          {/* The desk picker, with each desk's skills on it, rather than a
+              name-and-code form. It was a business owner's dialog until
+              opening a floor became the operator's alone; moving it here kept
+              it rather than replacing it with something that tells you less
+              about the floor you are about to open. */}
+          <div className="space-y-3 rounded-xl border border-[#2a2622] bg-[#131010] p-4">
             <h2 className="font-mono text-[11px] uppercase tracking-[0.14em] text-stone-500">
               Open a new floor
             </h2>
-            <label className="block text-sm">
-              <span className="text-stone-400">Business name</span>
-              <input
-                id="biz-name"
-                required
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-                placeholder="Sampaguita Catering"
-                className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-3 py-2 text-stone-100 outline-none focus:border-[#c9a227]"
-              />
-            </label>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block text-sm">
-                <span className="text-stone-400">Code</span>
-                <input
-                  id="biz-code"
-                  required
-                  value={form.code}
-                  onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })}
-                  placeholder="BIZ_CATER"
-                  className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-3 py-2 font-mono text-sm text-stone-100 outline-none focus:border-[#c9a227]"
-                />
-              </label>
-              <label className="block text-sm">
-                <span className="text-stone-400">Type</span>
-                <select
-                  id="biz-type"
-                  value={form.business_type}
-                  onChange={(e) => setForm({ ...form, business_type: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-3 py-2 text-stone-100"
-                >
-                  {(data?.businessTypes ?? []).map((t) => (
-                    <option key={t} value={t}>{TYPE_LABEL[t] ?? t}</option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            <p className="text-sm text-stone-400">
+              Pick the trade and the desks it opens with. The code is derived from
+              the name; the floor opens with nobody on it, and you hand it to an
+              owner beside this.
+            </p>
             <button
+              type="button"
+              onClick={() => setOpening(true)}
               disabled={busy}
               className="w-full rounded-lg bg-[#c9a227] px-4 py-2 font-medium text-[#1a1409] hover:bg-[#dab43a] disabled:opacity-50"
             >
-              Open the floor
+              Open a floor…
             </button>
             <p className="text-xs text-stone-500">
-              Creates the business and its nine desks, laid out like every other floor.
+              Only you can do this. There is no sign-up page, and a business owner
+              cannot open a floor or put anybody on one.
             </p>
-          </form>
+          </div>
 
           <form onSubmit={createAccount} className="space-y-3 rounded-xl border border-[#2a2622] bg-[#131010] p-4">
             <h2 className="font-mono text-[11px] uppercase tracking-[0.14em] text-stone-500">
@@ -577,6 +550,14 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
           </div>
         </section>
       </main>
+
+      {opening && (
+        <NewOfficeDialog
+          onClose={() => setOpening(false)}
+          create={(body) => api.platform.addBusiness(body)}
+          onOpened={() => { setOpening(false); load(); }}
+        />
+      )}
     </div>
   );
 }

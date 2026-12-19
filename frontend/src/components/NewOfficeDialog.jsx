@@ -1,16 +1,24 @@
-// Opening another office.
+// Opening an office.
 //
-// An owner of one floor can start another: a different line of business, its
-// own desks, its own catalogue, its own buyers. Same features and the same
-// rules — what changes is the trade, which decides what the desks are called
-// so a salon's floor does not read like an electrical contractor's.
+// A whole floor: a line of business, its own desks, its own catalogue, its own
+// buyers. What changes between one floor and the next is the trade, which
+// decides what the desks are called so a salon's floor does not read like an
+// electrical contractor's.
 //
-// Nothing of the new office is visible from the old one and nothing of the old
-// one leaks into it. They are separate tenants that happen to share a person.
+// This is the platform operator's dialog. It used to be a business owner's —
+// an owner of one floor could start another — and it moved here when opening a
+// floor became the operator's alone, because the alternative was losing the
+// desk picker with the skills on it. The operator opens the floor and then
+// hands it to somebody with an account; nothing of one floor is visible from
+// another.
+//
+// `create` is the call that actually opens it, so the dialog does not decide
+// which route it posts to — there is exactly one caller, and this stays honest
+// about not being a second way in.
 import { useEffect, useState } from 'react';
 import { api, Unauthorized } from './../api.js';
 
-export default function NewOfficeDialog({ onClose, onOpened }) {
+export default function NewOfficeDialog({ onClose, onOpened, create }) {
   const [lines, setLines] = useState([]);
   const [roster, setRoster] = useState([]);
   // Which desks the floor opens with. Null until the roster arrives, and
@@ -47,7 +55,7 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
     setBusy(true);
     setError(null);
     try {
-      const result = await api.openOffice({
+      const result = await create({
         name,
         business_type: line,
         // Only sent when it is a real subset: with every desk ticked this
@@ -94,10 +102,11 @@ export default function NewOfficeDialog({ onClose, onOpened }) {
         className="flex max-h-[88vh] w-full max-w-lg flex-col overflow-y-auto rounded-xl border border-slate-800 bg-slate-900 p-5"
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 className="text-base font-semibold text-slate-100">Open another office</h2>
+        <h2 className="text-base font-semibold text-slate-100">Open an office</h2>
         <p className="mt-1 text-sm text-slate-400">
-          A whole new floor: the desks you pick, their skills, and the payment
-          rules — with its own products, shops and buyers kept apart from this one.
+          A whole floor: the desks you pick, their skills, and the payment rules —
+          with its own products, shops and buyers kept apart from every other
+          floor. It opens with nobody on it; give it an owner below.
         </p>
 
         {error && <p className="mt-3 text-sm text-red-300">{error}</p>}
