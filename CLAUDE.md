@@ -134,6 +134,21 @@ the realtime path depends on triggers.
   — the signed-in account's memberships — never straight from the request. A socket joins
   one room per business its user belongs to (`biz:<uuid>`); there is no global room, and
   nothing is emitted except through `broadcast(businessId, …)`.
+- **Taking access away has to close the socket, because only REST closes itself.**
+  `resolveSession()` re-reads `user_businesses` on every request, so a revoked grant is
+  gone from the next REST call without anybody doing anything — that part is free. A
+  socket is not: `io.use()` resolves its user **once at connect** and the socket then
+  sits in its `biz:<uuid>` rooms for as long as it stays open, so a revoked person's
+  dashboard kept receiving that floor's approvals, drafts and logs until they happened
+  to reload. So `endAccess()` does both: it deletes the account's `sessions` rows, which
+  stops the cookie resolving at all, and disconnects every socket this process holds for
+  them, which makes the dashboard reconnect and be turned away. The suite proves it
+  rather than asserting it — it connects a real `socket.io-client`, checks it is in the
+  room, revokes, and waits for the disconnect. Two limits worth knowing: a second backend
+  instance holds its own sockets and this cannot reach them, so theirs drop on their next
+  reconnect, when the session is already gone; and on serverless there are no sockets at
+  all, so the session delete is the whole of it. If a third thing ever caches a user's
+  scope beyond one request, it has to be torn down here too.
 - **Roles are enforced server-side.** `owner` and `reviewer` both approve and reject;
   only an `owner` may pause or resume an agent, checked with `requireOwner(user, businessId)`
   before anything is written. The UI hides what a reviewer cannot do, but hiding is not
@@ -153,6 +168,19 @@ the realtime path depends on triggers.
   generates the password, returns it once, and 404s on a business that does not exist
   rather than creating an account and stranding it on a foreign key. There is no
   sign-up page and no tenant-side invite.
+  **Taking access away is the same three routes in reverse**, and all three go through
+  `endAccess()`. `PUT …/users/:id/access/:businessId` changes a role (the same upsert,
+  so owner → reviewer is this and not a second account),
+  `DELETE …/users/:id/access/:businessId` takes a person off a floor, and
+  `PATCH …/users/:id` with `is_active` switches a whole account off or back on — wider
+  and simpler, since `resolveSession()` joins on `u.is_active`, so a switched-off account
+  resolves no session on any floor while keeping its grants for when it comes back.
+  The operator cannot switch *themselves* off: no route can reactivate an account except
+  that one, and it needs an operator, so the deployment would be locked out of its own
+  portal until somebody opened psql. Revoking the last owner is allowed and **reported**
+  rather than refused — the operator opens floors that way and the portal says so in
+  amber — because refusing would make "replace this owner" depend on doing it in the
+  right order.
   `POST /api/businesses` used to be the hole in that: any account that was an owner
   somewhere could open another office and was made its owner, which is self-service
   business creation on a platform whose whole shape is one operator deciding who gets a
@@ -945,12 +973,10 @@ deployment change; it is faster than finding out from a customer.
 - `NewOfficeDialog` still wears the dashboard's slate-and-sky palette inside the Control
   Room's brown-and-gold one. It reads fine and works, but it is a visible seam where the
   dialog moved; restyling it is a pass over one file and nothing else depends on it.
-- The portal can put a person on a floor and cannot take them off again. There is no
-  route that revokes a grant, changes somebody from owner to reviewer, deactivates an
-  account or moves a floor from one owner to another — `user_businesses` is written in
-  exactly one place and never deleted. Undoing any of it is psql today. The reads are
-  honest about the state (`ownership.mjs` covers a deactivated owner dropping out of the
-  profile), but the writes are one-way, and a seller who leaves is the obvious next task.
+- Nothing deletes an account. Switching one off is reversible and keeps its grants, which
+  is the right default, but an account created by mistake stays in the list for ever and
+  `DELETE FROM users` is psql. It would have to decide what happens to the `action_logs`
+  and `approvals` rows that name the person, which is why it is not a one-liner.
 - Inventory, HR, Admin, Logistics, Security and Production agents are seeded and
   rendered but have no n8n workflow of their own. Sales, CRM, Payments and Marketing do.
 - The marketing round runs at 09:00 and drafts one promo per floor. It does not know

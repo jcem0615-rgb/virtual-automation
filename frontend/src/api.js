@@ -279,6 +279,19 @@ export const api = {
     users: () => request('/api/platform/users'),
     addUser: (body) =>
       request('/api/platform/users', { method: 'POST', body: JSON.stringify(body) }),
+    // Taking access away. Each one ends the account's sessions and drops any
+    // socket it is holding, so it stops at once rather than when the cookie
+    // happens to expire — see `endAccess()` for why the socket needs saying.
+    setAccess: (userId, businessId, role) =>
+      request(`/api/platform/users/${userId}/access/${businessId}`, {
+        method: 'PUT', body: JSON.stringify({ role }),
+      }),
+    revokeAccess: (userId, businessId) =>
+      request(`/api/platform/users/${userId}/access/${businessId}`, { method: 'DELETE' }),
+    setUserActive: (userId, isActive) =>
+      request(`/api/platform/users/${userId}`, {
+        method: 'PATCH', body: JSON.stringify({ is_active: isActive }),
+      }),
     setSubscription: (businessId, body) =>
       request(`/api/platform/subscriptions/${businessId}`, {
         method: 'PATCH', body: JSON.stringify(body),

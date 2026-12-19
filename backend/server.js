@@ -39,6 +39,7 @@ import {
   authenticate, createSession, destroySession, setSessionCookie,
   clearSessionCookie, secretsMatch, purgeExpiredSessions,
   roleFor, requireOwner, requirePlatformOwner, createUser, grantBusiness,
+  revokeBusiness, setUserActive, dropSessions,
 } from './auth.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
@@ -3025,7 +3026,12 @@ app.get('/api/platform/users', wrap(async (_req, res) => {
   const { rows } = await q(
     `SELECT u.id, u.email, u.display_name, u.is_active, u.is_platform_owner,
             u.created_at, u.last_login_at,
-            COALESCE(json_agg(json_build_object('code', b.code, 'role', ub.role)
+            -- business_id rides along because the access chips in the portal
+            -- are controls now rather than a read-out: each one revokes or
+            -- changes a role, and both are addressed by id.
+            COALESCE(json_agg(json_build_object(
+                       'business_id', b.id, 'code', b.code,
+                       'name', b.name, 'role', ub.role)
                      ORDER BY b.code) FILTER (WHERE b.id IS NOT NULL), '[]') AS access
        FROM users u
   LEFT JOIN user_businesses ub ON ub.user_id = u.id
@@ -3071,6 +3077,155 @@ app.post('/api/platform/users', wrap(async (req, res) => {
 
   // The only time this password is ever readable.
   res.status(201).json({ ok: true, user, password });
+}));
+
+/**
+ * Shut a person out, now rather than eventually.
+ *
+ * Deleting the grant is only half of it, and the quiet half is the one that
+ * matters. REST closes by itself: `resolveSession()` re-reads
+ * `user_businesses` on every single request, so the next call a revoked
+ * person makes already sees the smaller scope. The **socket** does not —
+ * `io.use()` resolves the user once at connect and the socket stays in its
+ * `biz:<uuid>` rooms, so without this an open dashboard keeps receiving that
+ * floor's approvals, drafts and logs until somebody reloads the page.
+ *
+ * So both: the sessions go, which stops the cookie resolving at all, and any
+ * socket this process is holding for them is disconnected, which makes the
+ * dashboard reconnect and be turned away. A second backend instance holds its
+ * own sockets and this cannot reach them — theirs drop on their next
+ * reconnect, when the session is gone. On a serverless deployment there are
+ * no sockets to begin with, so the session delete is the whole of it.
+ */
+async function endAccess(userId) {
+  const sessions = await dropSessions(userId);
+  let sockets = 0;
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.data?.user?.id === userId) { socket.disconnect(true); sockets += 1; }
+  }
+  return { sessions, sockets };
+}
+
+/** The floors this account is on, for logging a change against each of them. */
+async function floorsOf(userId) {
+  const { rows } = await q(
+    `SELECT ub.business_id, ub.role, b.code FROM user_businesses ub
+       JOIN businesses b ON b.id = ub.business_id
+      WHERE ub.user_id = $1`, [userId]);
+  return rows;
+}
+
+const readUser = async (id) => (await q(
+  `SELECT id, email, display_name, is_active, is_platform_owner FROM users WHERE id = $1`,
+  [id])).rows[0] ?? null;
+
+/**
+ * Take a person off one floor, or change what they may do on it.
+ *
+ * `PUT` with a role grants or re-grants — the same upsert the invite uses, so
+ * moving somebody from reviewer to owner is this and not a second account.
+ * `DELETE` revokes. Both are the operator's, like every other write in here.
+ */
+app.put('/api/platform/users/:id/access/:businessId', wrap(async (req, res) => {
+  const userId = assertUuid(req.params.id, 'user_id');
+  const businessId = assertUuid(req.params.businessId, 'business_id');
+  const role = req.body?.role;
+  if (!['owner', 'reviewer'].includes(role)) {
+    throw new HttpError(400, 'role must be owner or reviewer');
+  }
+  const user = await readUser(userId);
+  if (!user) throw new HttpError(404, 'account not found');
+  const { rows: business } = await q(
+    'SELECT id, code, name FROM businesses WHERE id = $1', [businessId]);
+  if (!business[0]) throw new HttpError(404, 'business not found');
+
+  await grantBusiness(userId, businessId, role);
+  await tx((client) => logAction(client, {
+    businessId,
+    action: 'ACCESS_GRANTED',
+    actor: req.user.email,
+    actorUserId: req.user.id,
+    detail: { account: user.email, role },
+  }));
+  // A demotion takes effect on the next request by itself, but the socket
+  // they already hold was scoped at connect — so it is closed either way.
+  const ended = await endAccess(userId);
+  res.json({ ok: true, user, business: business[0], role, ...ended });
+}));
+
+app.delete('/api/platform/users/:id/access/:businessId', wrap(async (req, res) => {
+  const userId = assertUuid(req.params.id, 'user_id');
+  const businessId = assertUuid(req.params.businessId, 'business_id');
+  const user = await readUser(userId);
+  if (!user) throw new HttpError(404, 'account not found');
+
+  const gone = await revokeBusiness(userId, businessId);
+  if (!gone) throw new HttpError(404, 'that account is not on that business');
+
+  await tx((client) => logAction(client, {
+    businessId,
+    action: 'ACCESS_REVOKED',
+    actor: req.user.email,
+    actorUserId: req.user.id,
+    detail: { account: user.email },
+  }));
+  const ended = await endAccess(userId);
+
+  // A floor can be left with nobody on it — the operator opens one that way
+  // and the portal says so in amber. It is reported rather than refused,
+  // because refusing would make "replace this owner" depend on doing it in
+  // the right order, and the state is both visible and one invite from fixed.
+  const owners = await ownersOf([businessId]);
+  res.json({ ok: true, user, owners_left: (owners[businessId] ?? []).length, ...ended });
+}));
+
+/**
+ * Switch a whole account off, or back on.
+ *
+ * Wider than a revoke and simpler: `resolveSession()` joins on `u.is_active`,
+ * so a switched-off account resolves no session anywhere, on any floor. The
+ * row stays, with its grants, so switching it back on restores exactly what
+ * it had — which is what you want for somebody on leave, or an account you
+ * suspect rather than one you are finished with.
+ *
+ * The operator cannot switch themselves off. There would be no way back: no
+ * route can set the flag or reactivate an account except this one, and it
+ * needs an operator to call it, so the deployment would be locked out of its
+ * own portal until somebody opened psql.
+ */
+app.patch('/api/platform/users/:id', wrap(async (req, res) => {
+  const userId = assertUuid(req.params.id, 'user_id');
+  if (typeof req.body?.is_active !== 'boolean') {
+    throw new HttpError(400, 'is_active must be true or false');
+  }
+  const user = await readUser(userId);
+  if (!user) throw new HttpError(404, 'account not found');
+  if (user.is_platform_owner && req.body.is_active === false) {
+    throw new HttpError(409,
+      'that is the platform operator — switching it off would lock this deployment '
+      + 'out of its own portal. Move the role with scripts/transfer-owner.js first.');
+  }
+
+  const floors = await floorsOf(userId);
+  const updated = await setUserActive(userId, req.body.is_active);
+  // One line per floor they are on, because each floor's own log is where a
+  // person goes to find out why somebody stopped appearing.
+  await tx(async (client) => {
+    for (const floor of floors) {
+      await logAction(client, {
+        businessId: floor.business_id,
+        action: req.body.is_active ? 'ACCOUNT_REACTIVATED' : 'ACCOUNT_DEACTIVATED',
+        actor: req.user.email,
+        actorUserId: req.user.id,
+        detail: { account: user.email, role: floor.role },
+      });
+    }
+  });
+
+  // Switching an account back on does not hand it a session; it signs in
+  // again like anybody else.
+  const ended = req.body.is_active ? { sessions: 0, sockets: 0 } : await endAccess(userId);
+  res.json({ ok: true, user: updated, floors: floors.map((f) => f.code), ...ended });
 }));
 
 // ---------------------------------------------------------- internal REST

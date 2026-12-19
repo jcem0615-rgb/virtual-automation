@@ -228,6 +228,9 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
   const [busy, setBusy] = useState(false);
   const [newAccount, setNewAccount] = useState(null);
   const [opening, setOpening] = useState(false);
+  // What the last access change actually did — which sessions it ended, and
+  // whether a floor was left with nobody on it.
+  const [note, setNote] = useState(null);
   const [accountForm, setAccountForm] = useState({ email: '', display_name: '', business_id: '', role: 'owner' });
 
   const load = useCallback(async () => {
@@ -276,6 +279,64 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
     }
   };
 
+  // ------------------------------------------------------------- access
+  // Taking access away is the one thing in here that cannot be undone by
+  // clicking again — a revoked grant has to be handed back deliberately —
+  // so each of these says what it is about to do and what it costs. The
+  // answer carries how many sessions and sockets it closed, which is the
+  // part worth seeing: it stopped now, not whenever the cookie expired.
+  const act = async (confirmation, run, describe) => {
+    if (confirmation && !window.confirm(confirmation)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await run();
+      setNote(describe(result));
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopped = (r) => (r.sessions
+    ? ` Signed out of ${r.sessions} session${r.sessions === 1 ? '' : 's'}${
+      r.sockets ? ` and closed ${r.sockets} open dashboard${r.sockets === 1 ? '' : 's'}` : ''}.`
+    : '');
+
+  const setRole = (user, access, role) => act(
+    null,
+    () => api.platform.setAccess(user.id, access.business_id, role),
+    (r) => `${user.email} is now ${role === 'owner' ? 'an owner' : 'a reviewer'} `
+      + `on ${access.code}.${stopped(r)} They sign in again to carry on.`,
+  );
+
+  const revoke = (user, access) => act(
+    `Take ${user.email} off ${access.code}?\n\nThey lose it the moment you confirm — `
+    + 'any dashboard they have open is closed and they are signed out. '
+    + 'Putting them back is a new grant.',
+    () => api.platform.revokeAccess(user.id, access.business_id),
+    (r) => `${user.email} is off ${access.code}.${stopped(r)}`
+      // The floor is allowed to have nobody on it, but the operator should
+      // hear about it rather than find out from the amber line later.
+      + (r.owners_left === 0
+        ? ` ${access.code} now has no owner — hand it to somebody below.`
+        : ''),
+  );
+
+  const setAccountActive = (user, on) => act(
+    on ? null
+      : `Switch ${user.email} off?\n\nEvery floor at once, not just one: they are `
+        + 'signed out and cannot sign in again until you switch them back on. '
+        + 'Their access is kept, so switching them on restores exactly what they had.',
+    () => api.platform.setUserActive(user.id, on),
+    (r) => (on
+      ? `${user.email} can sign in again${
+        r.floors?.length ? `, on ${r.floors.join(', ')}` : ' — they are on no floor yet'}.`
+      : `${user.email} is switched off everywhere.${stopped(r)}`),
+  );
+
   const businesses = data?.businesses ?? [];
   const totals = businesses.reduce((acc, b) => ({
     live: acc.live + (b.is_active ? 1 : 0),
@@ -321,6 +382,18 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6">
         {error && (
           <p className="rounded-lg border border-red-900 bg-red-950/40 p-3 text-sm text-red-200">{error}</p>
+        )}
+        {note && (
+          <p className="flex items-start justify-between gap-3 rounded-lg border border-[#3a332c] bg-[#161210] p-3 text-sm text-stone-300">
+            <span>{note}</span>
+            <button
+              type="button"
+              onClick={() => setNote(null)}
+              className="shrink-0 text-xs text-stone-500 underline"
+            >
+              Dismiss
+            </button>
+          </p>
         )}
 
         <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -524,25 +597,92 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
                   <th className="px-4 py-2.5 font-normal">Email</th>
                   <th className="px-4 py-2.5 font-normal">Access</th>
                   <th className="px-4 py-2.5 font-normal">Last signed in</th>
+                  <th className="px-4 py-2.5 font-normal text-right">Account</th>
                 </tr>
               </thead>
               <tbody>
                 {users.map((u) => (
-                  <tr key={u.id} className="border-t border-[#211d1a]">
-                    <td className="px-4 py-2.5">
+                  <tr key={u.id} className={`border-t border-[#211d1a] ${
+                    u.is_active ? '' : 'opacity-60'
+                  }`}>
+                    <td className="px-4 py-2.5 align-top">
                       <span className="text-stone-200">{u.email}</span>
                       {u.is_platform_owner && (
                         <span className="ml-2 rounded-full bg-[#1a1409] px-2 py-0.5 text-[11px] text-[#c9a227]">
                           operator
                         </span>
                       )}
+                      {!u.is_active && (
+                        <span className="ml-2 rounded-full bg-[#1d1210] px-2 py-0.5 text-[11px] text-red-300">
+                          switched off
+                        </span>
+                      )}
                     </td>
-                    <td className="px-4 py-2.5 font-mono text-xs text-stone-400">
-                      {u.access.length
-                        ? u.access.map((a) => `${a.code}:${a.role}`).join('  ')
-                        : '—'}
+                    {/* Each floor is a control, not a read-out: the role
+                        toggles and the × takes them off it. Both end the
+                        account's sessions, so it stops at once. */}
+                    <td className="px-4 py-2.5 align-top">
+                      {u.access.length === 0
+                        ? <span className="font-mono text-xs text-stone-600">—</span>
+                        : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {u.access.map((a) => (
+                              <span
+                                key={a.business_id}
+                                className="inline-flex items-center gap-1 rounded-full border border-[#3a332c] bg-[#0d0b0a] py-0.5 pl-2 pr-1 font-mono text-[11px]"
+                              >
+                                <span className="text-stone-300">{a.code}</span>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  title={a.role === 'owner'
+                                    ? 'Make them a reviewer here'
+                                    : 'Make them an owner here'}
+                                  onClick={() => setRole(u, a,
+                                    a.role === 'owner' ? 'reviewer' : 'owner')}
+                                  className={`rounded px-1 hover:underline disabled:opacity-50 ${
+                                    a.role === 'owner' ? 'text-[#c9a227]' : 'text-stone-500'
+                                  }`}
+                                >
+                                  {a.role}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  title={`Take ${u.email} off ${a.code}`}
+                                  onClick={() => revoke(u, a)}
+                                  className="rounded px-1 text-stone-600 hover:bg-[#2a1614] hover:text-red-300 disabled:opacity-50"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
                     </td>
-                    <td className="px-4 py-2.5 text-xs text-stone-500">{since(u.last_login_at)}</td>
+                    <td className="px-4 py-2.5 align-top text-xs text-stone-500">
+                      {since(u.last_login_at)}
+                    </td>
+                    <td className="px-4 py-2.5 align-top text-right">
+                      {/* The operator cannot switch themselves off: nothing
+                          could switch them back on again. */}
+                      {u.is_platform_owner ? (
+                        <span className="text-xs text-stone-600">you</span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setAccountActive(u, !u.is_active)}
+                          className={`rounded-lg border px-2.5 py-1 text-xs disabled:opacity-50 ${
+                            u.is_active
+                              ? 'border-[#3a332c] text-stone-400 hover:bg-[#2a1614] hover:text-red-300'
+                              : 'border-[#3a332c] text-emerald-300 hover:bg-[#13201a]'
+                          }`}
+                        >
+                          {u.is_active ? 'Switch off' : 'Switch on'}
+                        </button>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

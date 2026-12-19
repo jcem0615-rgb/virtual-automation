@@ -351,6 +351,49 @@ export async function grantBusiness(userId, businessId, role = 'reviewer') {
   );
 }
 
+/**
+ * Take a person off a floor. Answers whether there was anything to take: the
+ * operator asking to revoke a grant that is not there should be told so,
+ * rather than getting an ok that did nothing.
+ *
+ * Every read, write and socket room is derived from `user_businesses` through
+ * `resolveSession()`, which runs per request — so deleting the row closes the
+ * REST side on the very next call. The socket is the half that does not
+ * notice, because it resolved its user once at connect; `dropSessions()` and
+ * the disconnect in server.js are what close that.
+ */
+export async function revokeBusiness(userId, businessId) {
+  const { rowCount } = await q(
+    `DELETE FROM user_businesses WHERE user_id = $1 AND business_id = $2`,
+    [userId, businessId],
+  );
+  return rowCount > 0;
+}
+
+/**
+ * Switch an account off, or back on. `resolveSession()` joins on `u.is_active`,
+ * so an account switched off cannot resolve a session at all — it is locked
+ * out of everything in one column rather than per business.
+ */
+export async function setUserActive(userId, value) {
+  const { rows } = await q(
+    `UPDATE users SET is_active = $2 WHERE id = $1
+     RETURNING id, email, display_name, is_active, is_platform_owner`,
+    [userId, value],
+  );
+  return rows[0] ?? null;
+}
+
+/**
+ * End every session this account holds. Revoking access has to do this, not
+ * just delete the grant: a cookie that still resolves is a dashboard that
+ * keeps working until it expires, and `expires_at` is days away.
+ */
+export async function dropSessions(userId) {
+  const { rowCount } = await q('DELETE FROM sessions WHERE user_id = $1', [userId]);
+  return rowCount;
+}
+
 /** Housekeeping: drop rows for sessions that have already lapsed. */
 export async function purgeExpiredSessions() {
   const { rowCount } = await q('DELETE FROM sessions WHERE expires_at < now()');
