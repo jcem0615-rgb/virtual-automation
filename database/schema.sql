@@ -210,6 +210,25 @@ ALTER TABLE businesses ADD COLUMN IF NOT EXISTS business_type text NOT NULL DEFA
 ALTER TABLE businesses ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true;
 ALTER TABLE businesses ADD COLUMN IF NOT EXISTS created_by uuid REFERENCES users(id) ON DELETE SET NULL;
 
+-- Closing a floor, which is the owner's own act and not the operator's.
+--
+-- Distinct from `is_active` on purpose, and the two must not be merged.
+-- `is_active` is the **operator** suspending somebody; `closed_at` is the
+-- **owner** shutting their own office, either because they are pausing what
+-- they pay for or because they are done. They read the same way to everyone
+-- on the floor — the business leaves their scope entirely — but only one
+-- person can undo each, and they are not the same person.
+--
+-- Nothing is deleted. A closed floor keeps every order, message and note it
+-- ever had, which is the whole reason "delete" here is a column rather than
+-- a DELETE: an owner who closes by mistake, or comes back in March, has not
+-- lost a year of their business.
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS closed_at timestamptz;
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS closed_reason text
+  CHECK (closed_reason IS NULL OR closed_reason IN ('paused','closed'));
+ALTER TABLE businesses ADD COLUMN IF NOT EXISTS closed_by uuid
+  REFERENCES users(id) ON DELETE SET NULL;
+
 -- ---------------------------------------------------- provisioning a floor
 -- The nine desks every business gets, and where they sit on the canvas.
 -- seed.sql and the platform API both go through this, so a floor created from
@@ -1491,6 +1510,21 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   created_at    timestamptz NOT NULL DEFAULT now(),
   updated_at    timestamptz NOT NULL DEFAULT now()
 );
+
+-- PAUSED is the owner's own doing, which is why it is here beside the four
+-- the operator sets. Widened on an existing volume the same way the listing
+-- states were, because this file is re-run over databases that already hold
+-- subscriptions.
+DO $$
+BEGIN
+  ALTER TABLE subscriptions DROP CONSTRAINT IF EXISTS subscriptions_status_check;
+  ALTER TABLE subscriptions ADD CONSTRAINT subscriptions_status_check
+    CHECK (status IN ('TRIAL','ACTIVE','PAST_DUE','CANCELLED','PAUSED'));
+END $$;
+
+-- Where a pause came from, so resuming puts the subscription back to what it
+-- actually was rather than guessing ACTIVE at a floor that was on trial.
+ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS paused_from text;
 
 DROP TRIGGER IF EXISTS subscriptions_touch ON subscriptions;
 CREATE TRIGGER subscriptions_touch

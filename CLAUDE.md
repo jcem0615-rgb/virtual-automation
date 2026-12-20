@@ -44,7 +44,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/SalesPanel.jsx` | Orders, the money behind them, and the floor's rules. |
 | `frontend/src/components/LivePanel.jsx` | The yellow basket, the monitor, live claims. |
 | `frontend/src/components/NewOfficeDialog.jsx` | Opening a floor: the trade, its desks and their skills. Operator-only. |
-| `frontend/src/components/BusinessProfile.jsx` | Whose office this is: name, line of business, owner. |
+| `frontend/src/components/BusinessProfile.jsx` | Whose office this is: name, line, owner — and the owner's two doors out. |
 | `frontend/src/components/DesksPanel.jsx` | Which desks the floor has, and which it could have back. |
 | `frontend/src/components/NotesPanel.jsx` | The book: notes, minutes, handovers, the daily record. |
 | `frontend/src/components/MemoryPanel.jsx` | The server: what the desks have learnt, and the cap. |
@@ -189,6 +189,35 @@ the realtime path depends on triggers.
   picker that lived on a business's dashboard moved to the portal with that change —
   it is the only way to see what each desk would know before choosing it, and losing it
   would have been the real cost of the fix.
+- **An owner closes their own office; only the operator opens it again.** Opening a
+  floor is the operator's, but shutting one is not — it adds no floor, no account and no
+  bill, and the person doing it is the one it belongs to.
+  `POST /api/businesses/:id/close` takes `reason`: `paused` is "we are not trading this
+  month" and the subscription goes PAUSED, remembering in `paused_from` what it was so
+  resuming is exact rather than a guess at ACTIVE on a floor that was on trial; `closed`
+  is "we are done" and it is CANCELLED. Neither touches `is_active`, which stays the
+  operator's own lever — two different people, two different columns, and merging them
+  would lose which of them did it.
+  **Nothing is deleted.** `closed_at` is a column, which is the only reason the button
+  can say "close" without that being a lie found out later: every order, message, product
+  and note is still there, and `POST /api/platform/businesses/:id/restore` brings back the
+  same floor rather than an empty one wearing its name. `closing.mjs` counts the rows
+  before and after, because a change that turned this into a real DELETE would still pass
+  a test that only checked the floor had gone.
+  **It is one-way for the owner**, and deliberately: a closed floor is out of their scope,
+  so there is no screen left to undo it from, which makes closing a decision rather than a
+  toggle. Typing the office name is the confirmation, checked by the route and not only by
+  the dialog. The operator sees it in the portal — who shut it, which way, and what the
+  billing goes back to — and is the only way in. The owner's own sockets go with it, the
+  same way a revoke takes them, through `closeFloorSockets()`.
+- **A floor is open when two different people both say so.** `FLOOR_OPEN`
+  (`b.is_active AND b.closed_at IS NULL`) is one SQL expression used by every place that
+  asks, because the places that ask are scattered — `claimDesk()`, `fileDraft()`, the
+  inbound-post route, the product and account sweeps, both credential reads — and the
+  next one written would otherwise check whichever half existed at the time. They all
+  answer through `shutBody()`, so n8n gets 423 with `CLOSED` or `SUSPENDED` and aborts
+  the run either way; `desks.js` raises the same words, or "there is no n8n here" would
+  quietly be a way round the whole thing.
 - **A post copy belongs to an account, not to a platform.** `social_post_targets` is keyed
   `(post_id, account_id)` for the same reason `product_listings` is keyed by account: a
   business can hold two Facebook pages or two Shopee shops, and a post on one is not a post
@@ -279,9 +308,10 @@ the realtime path depends on triggers.
   per **account**, not per platform, because a business can hold two shops on one
   marketplace. The approval sits on the Inventory desk (`deskFor()`), so catalogue work
   shows up on the floor like everything else.
-- **Suspension closes a business everywhere.** `resolveSession()` only counts memberships
-  in businesses with `is_active`, so a suspended one leaves `businessIds` and every scope
-  derived from it: REST reads, guarded writes, socket rooms. `/api/internal/*` checks it
+- **Suspension closes a business everywhere, and so does closing one.** `resolveSession()`
+  counts only memberships in businesses that are `is_active` **and** have no `closed_at`,
+  so either one leaves `businessIds` and every scope derived from it: REST reads, guarded
+  writes, socket rooms. `/api/internal/*` checks it
   too — checkout and filing a draft return 423 with `status: 'SUSPENDED'`, so an n8n run
   aborts the same way it does for a paused agent. `release` stays open on purpose: it can
   only move an agent to IDLE, and blocking it would strand a desk in `WORKING`. The
@@ -428,11 +458,17 @@ the realtime path depends on triggers.
   portal's promise is intact. Inside a floor only an **owner** reads it
   (`GET /api/subscription`, `requireOwner`); a reviewer gets 403, because what the office
   pays is not their business. Another floor gets **404** through `assertInScope`, not 403,
-  so the route cannot be used to probe which businesses exist. An owner cannot write it.
-- **Nothing in the app acts on a subscription.** No status, no date and no unpaid bill
-  switches a floor off. Suspension is still `businesses.is_active`, set deliberately by
-  the operator, and it must stay that way: a date passing should not cut a seller off
-  mid-conversation with a buyer. Do not wire `PAST_DUE` to anything.
+  so the route cannot be used to probe which businesses exist. An owner cannot set what
+  they pay — the figures are the operator's — but they **can** stop paying it: pausing is
+  the one write an owner has here, and it is not really a write to the figures at all, it
+  shuts the office and the bill follows.
+- **Nothing in the app acts on a subscription by itself.** No status arrived at on its
+  own, no date and no unpaid bill switches a floor off: a date passing must not cut a
+  seller off mid-conversation with a buyer. Do not wire `PAST_DUE` to anything. PAUSED is
+  not an exception — it is not a state the app reaches on its own. It is written by the
+  owner clicking Pause, in the same request that closes their office, and the closing is
+  what stops the floor. Read it the other way round and you have built the thing this
+  rule forbids.
 - **PAUSED always wins.** No side effect (approve, reject, retry) may move a paused agent;
   go through `settleAgent()`.
 - **A desk taken off the floor is not deleted.** `approvals.agent_id` is NOT NULL ON DELETE
@@ -973,6 +1009,17 @@ deployment change; it is faster than finding out from a customer.
 - `NewOfficeDialog` still wears the dashboard's slate-and-sky palette inside the Control
   Room's brown-and-gold one. It reads fine and works, but it is a visible seam where the
   dialog moved; restyling it is a pass over one file and nothing else depends on it.
+- Closing an office is forever-ish for its owner and instant for everyone on it: a
+  reviewer standing on that floor loses it the moment the owner clicks, with no warning
+  and no say. That is the right default for a shop the owner is shutting, but a floor
+  with several people on it has no "are you sure, this affects N others" and no notice
+  to them afterwards — they simply find it gone. Telling them would need somewhere to
+  tell them, and this app has no mail.
+- Nothing sweeps closed offices. A floor closed two years ago still holds every row it
+  ever had, which is the point, but nothing ever reclaims it and nothing reports how much
+  is sitting there. A real delete — the operator's, after a cooling-off period — is the
+  obvious next step, and it has the same question `DELETE FROM users` has about the
+  history that names it.
 - Nothing deletes an account. Switching one off is reversible and keeps its grants, which
   is the right default, but an account created by mistake stays in the list for ever and
   `DELETE FROM users` is psql. It would have to decide what happens to the `action_logs`

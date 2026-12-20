@@ -166,6 +166,15 @@ export const api = {
   // `platform.addBusiness`, because only the operator may.
   businessLines: () => request('/api/business-lines'),
 
+  // Closing an office, or pausing what it costs. An owner's own two doors
+  // out, and both are one-way for them: a closed floor leaves their scope,
+  // so only the operator can open it again. `confirm` is the office name,
+  // typed — a click is the wrong weight for something you cannot undo.
+  closeOffice: (id, reason, confirm) =>
+    request(`/api/businesses/${id}/close`, {
+      method: 'POST', body: JSON.stringify({ reason, confirm }),
+    }),
+
   // What this floor pays. An owner's read: a reviewer gets 403 and another
   // floor gets 404. Read-only — the operator sets the figures.
   subscription: (businessId) =>
@@ -276,6 +285,10 @@ export const api = {
         method: 'PATCH',
         body: JSON.stringify({ is_active: isActive }),
       }),
+    // Opening a floor its owner closed. Only here: a closed floor is out of
+    // its own people's scope, so the operator is the way back.
+    restoreBusiness: (id) =>
+      request(`/api/platform/businesses/${id}/restore`, { method: 'POST' }),
     users: () => request('/api/platform/users'),
     addUser: (body) =>
       request('/api/platform/users', { method: 'POST', body: JSON.stringify(body) }),

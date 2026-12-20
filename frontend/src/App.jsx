@@ -73,6 +73,9 @@ export default function App() {
   const [connection, setConnection] = useState(REALTIME ? 'connecting' : 'polling');
   const [selectedAgentId, setSelectedAgentId] = useState(null);
   const [error, setError] = useState(null);
+  // What just happened that the screen can no longer show: closing an office
+  // takes the floor out of scope, so the only trace left is what we say.
+  const [note, setNote] = useState(null);
   // On a phone the dashboard is a set of tabs rather than one long scroll:
   // the queue is what the app is for, so that is where it opens.
   const [tab, setTab] = useState('queue');
@@ -274,10 +277,17 @@ export default function App() {
     return (
       <div className="flex min-h-full items-center justify-center bg-slate-950 p-6">
         <div className="max-w-sm text-center">
-          <h1 className="text-lg font-semibold text-slate-100">No office is open for you</h1>
+          <h1 className="text-lg font-semibold text-slate-100">
+            {note ? 'That office is shut' : 'No office is open for you'}
+          </h1>
+          {/* An owner who just closed their only floor lands here, and this
+              is the one place left to tell them what happened — the dashboard
+              that would have said it is the thing they closed. Without this
+              they get a bare "no office" screen a second after clicking, which
+              reads like something went wrong rather than like it worked. */}
           <p className="mt-2 text-sm text-slate-400">
-            This account is not on an active business right now. Whoever runs your
-            Virtual Office can restore it or grant you access.
+            {note ?? 'This account is not on an active business right now. Whoever runs '
+              + 'your Virtual Office can restore it or grant you access.'}
           </p>
           <button
             onClick={signOut}
@@ -375,6 +385,18 @@ export default function App() {
       {error && (
         <p className="mx-auto max-w-7xl px-4 pt-3 text-sm text-red-300">{error}</p>
       )}
+      {note && (
+        <p className="mx-auto flex max-w-7xl items-start justify-between gap-3 px-4 pt-3 text-sm text-amber-200">
+          <span>{note}</span>
+          <button
+            type="button"
+            onClick={() => setNote(null)}
+            className="shrink-0 text-xs text-slate-500 underline"
+          >
+            Dismiss
+          </button>
+        </p>
+      )}
 
       {/* grid-cols-1 matters: an implicit `auto` column sizes to its content,
           so the canvas's own measured width would hold the column open and the
@@ -389,7 +411,25 @@ export default function App() {
                 who answers for it. Only when one office is showing — on the
                 all-businesses view there is no single profile to print. */}
             {businessId !== 'all' && (
-              <BusinessProfile business={businesses.find((b) => b.id === businessId) ?? null} />
+              <BusinessProfile
+                business={businesses.find((b) => b.id === businessId) ?? null}
+                isOwner={isOwnerHere}
+                onClosed={(result) => {
+                  // The floor has left this account's scope, so there is
+                  // nothing here to refresh towards — everything is re-read
+                  // from the server rather than patched, and the socket is
+                  // already gone because the server dropped it. An account
+                  // whose only floor this was lands on the "no active
+                  // business" screen App renders below, which is the honest
+                  // place to be.
+                  setNote(result?.note ?? null);
+                  setSelectedAgentId(null);
+                  setBusinessId('all');
+                  api.me()
+                    .then((me) => { setUser(me.user); setBusinesses(me.businesses); })
+                    .catch(() => {});
+                }}
+              />
             )}
             {businessId === 'all' && businesses.length > 1 && (
               <div className="flex flex-wrap items-center gap-1.5">

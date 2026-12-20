@@ -83,7 +83,10 @@ export async function runDesk(ctx, { department, businessId = null, businessCode
   });
 
   if (claim.notFound) throw new HttpError(404, `this floor has no ${department} desk`);
-  if (claim.suspended) throw new HttpError(423, 'this business is suspended');
+  // The same refusal claimDesk() hands a workflow, in the same words: a floor
+  // the operator suspended or its owner closed is shut to the in-process
+  // runner too, or "there is no n8n here" would quietly become a way round it.
+  if (claim.shut) throw new HttpError(423, claim.shut.error);
   if (claim.paused) throw new HttpError(423, `the ${department} desk is paused`);
 
   const { agent, skills, memory } = claim;

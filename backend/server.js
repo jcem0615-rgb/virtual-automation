@@ -94,6 +94,25 @@ function broadcast(businessId, event, payload) {
   io.to(roomFor(businessId)).emit(event, payload);
 }
 
+/**
+ * Turf everyone off a floor that has just closed.
+ *
+ * `resolveSession()` re-reads the scope on every request, so REST shuts by
+ * itself the moment `closed_at` is set — but a socket resolved its user once
+ * at connect and is still sitting in this room, and would carry on receiving
+ * the floor's events. Same hole as a revoked grant, same answer: disconnect,
+ * and the dashboard reconnects into a scope that no longer has the floor in
+ * it. Only this process's sockets, as ever; a second instance's drop on their
+ * next reconnect, and serverless has none.
+ */
+function closeFloorSockets(businessId) {
+  let dropped = 0;
+  for (const socket of io.sockets.sockets.values()) {
+    if (socket.rooms.has(roomFor(businessId))) { socket.disconnect(true); dropped += 1; }
+  }
+  return dropped;
+}
+
 // Socket.io carries the same session cookie as the REST calls.
 io.use((socket, next) => {
   resolveSession(readCookie(socket.handshake.headers.cookie, COOKIE_NAME))
@@ -316,9 +335,37 @@ const wrap = (handler) => (req, res, next) =>
  * one aborts with 423 instead of quietly filing work nobody can act on.
  * Returns the body to send back, or null when the floor is open.
  */
+/**
+ * A floor is open when the operator has not suspended it AND its owner has
+ * not closed or paused it. Two different people, two different columns, one
+ * answer to "can anything happen here" — written once because the places
+ * that ask are spread across this file and the next one to be added would
+ * otherwise check only the half that existed when it was written.
+ */
+const FLOOR_OPEN = 'b.is_active AND b.closed_at IS NULL';
+
+/** The 423 body for a floor that is shut, saying which way it is shut. */
+const shutBody = (row) => (row?.closed_at
+  ? { ok: false, status: 'CLOSED',
+      error: row.closed_reason === 'paused'
+        ? 'this office is paused — abort this run'
+        : 'this office is closed — abort this run' }
+  : { ok: false, status: 'SUSPENDED',
+      error: 'this business is suspended — abort this run' });
+
 async function internalGate(businessId) {
-  const { rows } = await q(`SELECT is_active FROM businesses WHERE id = $1`, [businessId]);
+  const { rows } = await q(
+    `SELECT is_active, closed_at, closed_reason FROM businesses WHERE id = $1`, [businessId]);
   if (!rows[0]) throw new HttpError(404, 'business not found');
+  // A floor the owner closed or paused is shut to n8n for the same reason a
+  // suspended one is, and says so in the same shape so a run aborts rather
+  // than filing work onto a floor nobody can reach.
+  if (rows[0].closed_at) {
+    return { ok: false, status: 'CLOSED',
+      error: rows[0].closed_reason === 'paused'
+        ? 'this office is paused — abort this run'
+        : 'this office is closed — abort this run' };
+  }
   if (rows[0].is_active) return null;
   return { ok: false, status: 'SUSPENDED',
     error: 'this business is suspended — abort this run' };
@@ -600,6 +647,98 @@ app.get('/api/subscription', wrap(async (req, res) => {
 app.post('/api/businesses', wrap(async () => {
   throw new HttpError(403,
     'only the platform operator opens an office — ask them to add it for you');
+}));
+
+/**
+ * Close an office, or pause what it costs — the owner's own two doors out,
+ * and they lead to the same room.
+ *
+ * Opening a floor is the operator's; closing one is not. An owner shutting
+ * their own shop is nothing like creating a business: it adds no floor, no
+ * account and no bill, and the person doing it is the one it belongs to.
+ *
+ * **Nothing is deleted.** `closed_at` is a column, so every order, message,
+ * product and note the floor ever had is still there — which is the whole
+ * reason the button can say Delete without that being a lie waiting to be
+ * discovered. What a close actually does is take the floor out of
+ * `resolveSession()`'s join, exactly where a suspension already lives, so in
+ * one place it leaves every read, every guarded write and every socket room
+ * for everybody on it. `internalGate()` turns n8n away for the same reason.
+ *
+ * **It is one-way for the owner.** A closed floor is gone from their scope,
+ * so there is no screen left for them to un-close it from; only the operator
+ * sees it, in the portal, and only the operator brings it back. That is the
+ * shape the operator asked for, and it is the honest one: if an owner could
+ * undo it themselves the close would be a toggle rather than a decision.
+ *
+ * The two reasons differ only in what they say and what happens to the bill.
+ * `paused` is "we are not trading this month" and the subscription goes
+ * PAUSED, remembering what it was so resuming is exact rather than a guess
+ * at ACTIVE on a floor that was on trial. `closed` is "we are done" and the
+ * subscription is CANCELLED. Neither touches `is_active`: suspending is
+ * still the operator's and the two must not be conflated.
+ */
+app.post('/api/businesses/:id/close', wrap(async (req, res) => {
+  const businessId = assertUuid(req.params.id, 'business_id');
+  assertInScope(req.user, businessId);
+  requireOwner(req.user, businessId);
+
+  const reason = req.body?.reason ?? 'closed';
+  if (!['paused', 'closed'].includes(reason)) {
+    throw new HttpError(400, 'reason must be paused or closed');
+  }
+
+  const { rows: found } = await q(
+    'SELECT id, code, name, closed_at FROM businesses WHERE id = $1', [businessId]);
+  const business = found[0];
+  if (!business) throw new HttpError(404, 'business not found');
+  if (business.closed_at) throw new HttpError(409, 'this office is already closed');
+
+  // Typing the name is the confirmation. A dialog that only needs a click is
+  // the wrong weight for something the person doing it cannot undo.
+  if (String(req.body?.confirm ?? '').trim() !== business.name) {
+    throw new HttpError(400,
+      `type the office name exactly — "${business.name}" — to confirm`);
+  }
+
+  await tx(async (client) => {
+    await client.query(
+      `UPDATE businesses SET closed_at = now(), closed_reason = $2, closed_by = $3
+        WHERE id = $1`,
+      [businessId, reason, req.user.id]);
+    // The bill follows, and a pause remembers where it came back from.
+    await client.query(
+      `UPDATE subscriptions
+          SET paused_from = CASE WHEN $2 = 'paused' THEN status ELSE paused_from END,
+              status = CASE WHEN $2 = 'paused' THEN 'PAUSED' ELSE 'CANCELLED' END
+        WHERE business_id = $1`,
+      [businessId, reason]);
+    await logAction(client, {
+      businessId,
+      action: reason === 'paused' ? 'OFFICE_PAUSED' : 'OFFICE_CLOSED',
+      actor: req.user.email,
+      actorUserId: req.user.id,
+      detail: { code: business.code, name: business.name },
+    });
+  });
+
+  // The same reason a revoke has to: REST re-reads the scope per request and
+  // closes itself, but a socket resolved its user once at connect and is
+  // sitting in this floor's room. Everyone on it goes, not just the person
+  // who clicked — the floor is shut for all of them.
+  const dropped = closeFloorSockets(businessId);
+
+  res.json({
+    ok: true,
+    closed: reason,
+    business: { id: businessId, code: business.code, name: business.name },
+    sockets: dropped,
+    note: reason === 'paused'
+      ? 'The office is paused and nothing of it is reachable. Ask whoever runs '
+        + 'this platform to start it again — the orders, messages and notes are all kept.'
+      : 'The office is closed. Nothing is deleted, but only whoever runs this '
+        + 'platform can open it again.',
+  });
 }));
 
 /** The lines of business a floor can be opened for, for the picker. */
@@ -1711,7 +1850,9 @@ app.post('/api/posts/ask', wrap(async (req, res) => {
   }
 
   const { rows: business } = await q(
-    'SELECT code, name, business_type, is_active FROM businesses WHERE id = $1', [businessId]);
+    `SELECT code, name, business_type, is_active, closed_at
+       FROM businesses WHERE id = $1`, [businessId]);
+  if (business[0]?.closed_at) throw new HttpError(409, 'this office is closed');
   if (!business[0]?.is_active) throw new HttpError(409, 'this business is suspended');
 
   // A paused desk would abort the run at checkout, so say so now rather than
@@ -2803,7 +2944,10 @@ app.use('/api/platform', requirePlatformOwner);
 app.get('/api/platform/overview', wrap(async (_req, res) => {
   const { rows: businesses } = await q(
     `SELECT b.id, b.code, b.name, b.business_type, b.timezone, b.currency,
-            b.is_active, b.created_at,
+            b.is_active, b.created_at, b.closed_at, b.closed_reason,
+            -- Who shut it, so the operator is not guessing which of the
+            -- floor's people decided this.
+            (SELECT email FROM users WHERE id = b.closed_by) AS closed_by,
             (SELECT count(*) FROM agents a
               WHERE a.business_id = b.id AND a.removed_at IS NULL) AS agent_count,
             (SELECT count(*) FROM user_businesses ub WHERE ub.business_id = b.id) AS member_count
@@ -2843,7 +2987,8 @@ app.get('/api/platform/overview', wrap(async (_req, res) => {
   // portal keeps is that the operator never reads a draft, a recipient or a
   // customer's name, and a plan and a renewal date are none of those.
   const { rows: subs } = await q(
-    `SELECT business_id, plan, status, monthly_price, renews_on, started_on, note
+    `SELECT business_id, plan, status, monthly_price, renews_on, started_on,
+            note, paused_from
        FROM subscriptions`,
   );
 
@@ -3018,7 +3163,57 @@ app.patch('/api/platform/businesses/:id', wrap(async (req, res) => {
     [id, req.body.is_active],
   );
   if (!rows[0]) throw new HttpError(404, 'business not found');
-  res.json({ ok: true, business: rows[0] });
+  // Suspending shuts a floor the same way closing does, so the sockets on it
+  // have to go for the same reason — scope is re-read per request, a socket
+  // is not. Restoring leaves them alone: a reconnect brings the floor back.
+  const sockets = req.body.is_active ? 0 : closeFloorSockets(id);
+  res.json({ ok: true, business: rows[0], sockets });
+}));
+
+/**
+ * Open a floor its owner closed or paused.
+ *
+ * Only here, and that is the point. A close takes the floor out of its own
+ * people's scope, so there is no screen left for them to undo it from — the
+ * operator is the way back, which makes closing a decision rather than a
+ * toggle. Nothing was deleted, so this is one column and the floor is whole:
+ * same orders, same messages, same notes, same desks where they stood.
+ *
+ * A paused subscription goes back to what it actually was, from
+ * `paused_from`. A cancelled one is left cancelled on purpose — the floor is
+ * open again, but what it pays is the operator's to set, in the card beside
+ * this, rather than something a restore quietly decides.
+ */
+app.post('/api/platform/businesses/:id/restore', wrap(async (req, res) => {
+  const id = assertUuid(req.params.id, 'business_id');
+  const { rows: found } = await q(
+    'SELECT id, code, name, closed_at, closed_reason FROM businesses WHERE id = $1', [id]);
+  const business = found[0];
+  if (!business) throw new HttpError(404, 'business not found');
+  if (!business.closed_at) throw new HttpError(409, 'this office is not closed');
+
+  const restored = await tx(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE businesses SET closed_at = NULL, closed_reason = NULL, closed_by = NULL
+        WHERE id = $1
+        RETURNING id, code, name, is_active, business_type`,
+      [id]);
+    await client.query(
+      `UPDATE subscriptions
+          SET status = COALESCE(paused_from, status), paused_from = NULL
+        WHERE business_id = $1 AND status = 'PAUSED'`,
+      [id]);
+    await logAction(client, {
+      businessId: id,
+      action: 'OFFICE_REOPENED',
+      actor: req.user.email,
+      actorUserId: req.user.id,
+      detail: { code: business.code, was: business.closed_reason },
+    });
+    return rows[0];
+  });
+
+  res.json({ ok: true, business: restored, was: business.closed_reason });
 }));
 
 /** Accounts, so a new customer can be handed their own sign-in. */
@@ -3251,7 +3446,8 @@ app.use('/api/internal', (req, _res, next) => {
 async function claimDesk({ department, businessId = null, businessCode = null, message, actor = 'n8n' }) {
   const result = await tx(async (client) => {
     const { rows } = await client.query(
-      `SELECT ag.id, ag.business_id, ag.status, b.is_active
+      `SELECT ag.id, ag.business_id, ag.status,
+              ${FLOOR_OPEN} AS open, b.closed_at, b.closed_reason
          FROM agents ag JOIN businesses b ON b.id = ag.business_id
         WHERE ag.department = $1
           AND ag.removed_at IS NULL
@@ -3262,7 +3458,7 @@ async function claimDesk({ department, businessId = null, businessCode = null, m
     );
     const target = rows[0];
     if (!target) return { notFound: true };
-    if (!target.is_active) return { suspended: true };
+    if (!target.open) return { shut: shutBody(target) };
     if (target.status === 'PAUSED') return { paused: true, agentId: target.id };
 
     const { rows: updated } = await client.query(
@@ -3303,11 +3499,7 @@ app.post('/api/internal/agents/checkout', wrap(async (req, res) => {
 
   const result = await claimDesk({ department, businessId, businessCode, message });
   if (result.notFound) throw new HttpError(404, 'no agent for that business and department');
-  if (result.suspended) {
-    res.status(423).json({ ok: false, status: 'SUSPENDED',
-      error: 'this business is suspended — abort this run' });
-    return;
-  }
+  if (result.shut) { res.status(423).json(result.shut); return; }
   if (result.paused) {
     res.status(423).json({ ok: false, status: 'PAUSED', agent_id: result.agentId,
       error: 'agent is paused — abort this run' });
@@ -3329,12 +3521,13 @@ app.post('/api/internal/agents/checkout', wrap(async (req, res) => {
 async function fileDraft({ agentId, payload, actor = 'n8n' }) {
   return tx(async (client) => {
     const { rows: agents } = await client.query(
-      `SELECT ag.id, ag.business_id, ag.status, ag.removed_at, b.is_active
+      `SELECT ag.id, ag.business_id, ag.status, ag.removed_at,
+              ${FLOOR_OPEN} AS open, b.closed_at, b.closed_reason
          FROM agents ag JOIN businesses b ON b.id = ag.business_id
         WHERE ag.id = $1 FOR UPDATE OF ag`, [agentId]);
     const agent = agents[0];
     if (!agent || agent.removed_at) return { notFound: true };
-    if (!agent.is_active) return { suspended: true };
+    if (!agent.open) return { shut: shutBody(agent) };
     if (agent.status === 'PAUSED') return { paused: true };
 
     const { rows } = await client.query(
@@ -3375,11 +3568,7 @@ app.post('/api/internal/approvals', wrap(async (req, res) => {
   const result = await fileDraft({ agentId, payload });
 
   if (result.notFound) throw new HttpError(404, 'agent not found');
-  if (result.suspended) {
-    res.status(423).json({ ok: false, status: 'SUSPENDED',
-      error: 'this business is suspended — draft not filed' });
-    return;
-  }
+  if (result.shut) { res.status(423).json(result.shut); return; }
   if (result.paused) {
     res.status(423).json({ ok: false, status: 'PAUSED',
       error: 'agent is paused — draft not filed' });
@@ -3412,14 +3601,15 @@ app.post('/api/internal/posts', wrap(async (req, res) => {
 
   const result = await tx(async (client) => {
     const { rows: found } = await client.query(
-      `SELECT b.id, b.is_active FROM businesses b
+      `SELECT b.id, ${FLOOR_OPEN} AS open, b.closed_at, b.closed_reason
+         FROM businesses b
         WHERE ($1::uuid IS NULL OR b.id = $1::uuid)
           AND ($2::text IS NULL OR b.code = $2::text)`,
       [businessId ?? null, businessCode ?? null],
     );
     const business = found[0];
     if (!business) return { notFound: true };
-    if (!business.is_active) return { suspended: true };
+    if (!business.open) return { shut: shutBody(business) };
 
     // Which account each copy is on. A post that comes in from the platform
     // belongs to the account it was found on; told only a platform, that is
@@ -3508,11 +3698,7 @@ app.post('/api/internal/posts', wrap(async (req, res) => {
   });
 
   if (result.notFound) throw new HttpError(404, 'business not found');
-  if (result.suspended) {
-    res.status(423).json({ ok: false, status: 'SUSPENDED',
-      error: 'this business is suspended — post not synced' });
-    return;
-  }
+  if (result.shut) { res.status(423).json(result.shut); return; }
   // A copy with no account behind it has nowhere to live and nothing to be
   // published with, so it is refused here rather than written as a row that
   // can never sync.
@@ -3676,7 +3862,7 @@ app.get('/api/internal/products', wrap(async (req, res) => {
             p.stock, p.images, p.status, b.code AS business_code, b.name AS business_name,
             b.business_type
        FROM products p
-       JOIN businesses b ON b.id = p.business_id AND b.is_active
+       JOIN businesses b ON b.id = p.business_id AND ${FLOOR_OPEN}
       WHERE ($1::uuid IS NULL OR p.business_id = $1::uuid)
         AND ($2::text IS NULL OR b.code = $2::text)
         AND p.status <> 'ARCHIVED'
@@ -3712,7 +3898,7 @@ app.get('/api/internal/accounts', wrap(async (req, res) => {
     `SELECT a.id, a.business_id, a.platform, a.label, a.external_id, a.region,
             a.sync_enabled, a.last_synced_at, b.code AS business_code
        FROM platform_accounts a
-       JOIN businesses b ON b.id = a.business_id AND b.is_active
+       JOIN businesses b ON b.id = a.business_id AND ${FLOOR_OPEN}
       WHERE a.platform = ANY($1::text[])
       ORDER BY b.code, a.platform, a.label`,
     [wanted]);
@@ -3733,10 +3919,10 @@ app.get('/api/internal/accounts/:id/credentials', wrap(async (req, res) => {
   if (!account) throw new HttpError(404, 'account not found');
 
   const { rows: business } = await q(
-    'SELECT is_active FROM businesses WHERE id = $1', [account.business_id]);
-  if (!business[0]?.is_active) {
-    res.status(423).json({ ok: false, status: 'SUSPENDED',
-      error: 'this business is suspended' });
+    'SELECT is_active, closed_at, closed_reason FROM businesses WHERE id = $1',
+    [account.business_id]);
+  if (!business[0]?.is_active || business[0]?.closed_at) {
+    res.status(423).json(shutBody(business[0]));
     return;
   }
   if (!account.sync_enabled) {
@@ -3910,9 +4096,10 @@ async function credentialsForAccount(accountId) {
   // over. Suspension closes a business everywhere, and "everywhere" has to
   // include the path that does not go through HTTP.
   const { rows: business } = await q(
-    'SELECT is_active FROM businesses WHERE id = $1', [account.business_id]);
-  if (!business[0]?.is_active) {
-    throw new HttpError(423, 'this business is suspended');
+    'SELECT is_active, closed_at, closed_reason FROM businesses WHERE id = $1',
+    [account.business_id]);
+  if (!business[0]?.is_active || business[0]?.closed_at) {
+    throw new HttpError(423, shutBody(business[0]).error);
   }
   if (!account.sync_enabled) {
     throw new HttpError(423, `sync is paused for ${account.label}`);

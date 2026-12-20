@@ -843,7 +843,8 @@ export function registerLive(app, ctx) {
     }
     const { rows } = await q(
       `SELECT s.id FROM live_sessions s
-         JOIN businesses b ON b.id = s.business_id AND b.is_active
+         JOIN businesses b
+           ON b.id = s.business_id AND b.is_active AND b.closed_at IS NULL
         WHERE ($1 = 'ALL' OR s.status = $1)
         ORDER BY s.started_at DESC NULLS LAST LIMIT 50`, [status]);
     const sessions = [];
@@ -884,13 +885,21 @@ export function registerLive(app, ctx) {
     }
     const { rows } = await q(
       `SELECT s.id, s.business_id, s.status, s.armed_approval_id, b.is_active,
-              a.status AS approval_status
+              b.closed_at, a.status AS approval_status
          FROM live_sessions s
          JOIN businesses b ON b.id = s.business_id
          LEFT JOIN approvals a ON a.id = s.armed_approval_id
         WHERE s.id = $1`, [sessionId]);
     const session = rows[0];
     if (!session) throw new HttpError(404, 'session not found');
+    // A floor its owner closed or paused is shut to a live run the same way
+    // a suspended one is — see internalGate(), which says it for every other
+    // /api/internal route.
+    if (session.closed_at) {
+      res.status(423).json({ ok: false, status: 'CLOSED',
+        error: 'this office is closed — abort this run' });
+      return;
+    }
     if (!session.is_active) {
       res.status(423).json({ ok: false, status: 'SUSPENDED',
         error: 'this business is suspended — abort this run' });
@@ -989,13 +998,22 @@ export function registerLive(app, ctx) {
 
     const { rows } = await q(
       `SELECT s.id, s.business_id, s.status, s.reply_template, s.hold_minutes,
-              s.platform, s.armed_approval_id, b.is_active, a.status AS approval_status
+              s.platform, s.armed_approval_id, b.is_active, b.closed_at,
+              a.status AS approval_status
          FROM live_sessions s
          JOIN businesses b ON b.id = s.business_id
          LEFT JOIN approvals a ON a.id = s.armed_approval_id
         WHERE s.id = $1`, [sessionId]);
     const session = rows[0];
     if (!session) throw new HttpError(404, 'session not found');
+    // A floor its owner closed or paused is shut to a live run the same way
+    // a suspended one is — see internalGate(), which says it for every other
+    // /api/internal route.
+    if (session.closed_at) {
+      res.status(423).json({ ok: false, status: 'CLOSED',
+        error: 'this office is closed — abort this run' });
+      return;
+    }
     if (!session.is_active) {
       res.status(423).json({ ok: false, status: 'SUSPENDED',
         error: 'this business is suspended — abort this run' });

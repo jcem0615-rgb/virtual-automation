@@ -279,6 +279,26 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
     }
   };
 
+  // Opening a floor its owner closed. Only the operator can: a closed floor
+  // is out of its own people's scope, so there is no screen left for them.
+  const reopen = async (business) => {
+    if (!window.confirm(
+      `Open ${business.name} again?\n\nIts people get it back exactly as it was — `
+      + 'every order, message and note was kept.')) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await api.platform.restoreBusiness(business.id);
+      setNote(`${business.name} is open again${
+        result.was === 'paused' ? ', and its billing is back to what it was' : ''}.`);
+      await load();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // ------------------------------------------------------------- access
   // Taking access away is the one thing in here that cannot be undone by
   // clicking again — a revoked grant has to be handed back deliberately —
@@ -424,7 +444,8 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
               <article
                 key={b.id}
                 className={`rounded-xl border bg-[#131010] p-4 ${
-                  b.is_active ? 'border-[#2a2622]' : 'border-red-950 opacity-70'
+                  b.closed_at ? 'border-amber-900/60 opacity-80'
+                    : b.is_active ? 'border-[#2a2622]' : 'border-red-950 opacity-70'
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
@@ -444,6 +465,17 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
                         ? <span className="text-amber-300/80">no owner yet</span>
                         : b.owners.map((o) => o.name || o.email).join(', ')}
                     </p>
+                    {/* A floor its own owner shut. They cannot see it at all
+                        now — this card is the only place it exists, and the
+                        button below is the only way back. */}
+                    {b.closed_at && (
+                      <p className="mt-1 text-xs text-amber-300/90">
+                        {b.closed_reason === 'paused' ? 'Paused' : 'Closed'} by
+                        {' '}{b.closed_by ?? 'its owner'} · {since(b.closed_at)}
+                        {b.subscription?.paused_from
+                          && ` · billing returns to ${b.subscription.paused_from.toLowerCase()}`}
+                      </p>
+                    )}
                   </div>
                   <DeskGrid desks={b.desks} />
                 </div>
@@ -473,16 +505,26 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
                   <span className="font-mono text-[11px] text-stone-500">
                     last activity {since(b.last_action_at)}
                   </span>
-                  <button
-                    onClick={() => toggle(b)}
-                    className={`rounded-lg px-3 py-1.5 text-xs ${
-                      b.is_active
-                        ? 'border border-[#3a332c] text-stone-300 hover:bg-[#1b1613]'
-                        : 'bg-[#c9a227] font-medium text-[#1a1409] hover:bg-[#dab43a]'
-                    }`}
-                  >
-                    {b.is_active ? 'Suspend' : 'Restore'}
-                  </button>
+                  {b.closed_at ? (
+                    <button
+                      disabled={busy}
+                      onClick={() => reopen(b)}
+                      className="rounded-lg bg-[#c9a227] px-3 py-1.5 text-xs font-medium text-[#1a1409] hover:bg-[#dab43a] disabled:opacity-50"
+                    >
+                      Open it again
+                    </button>
+                  ) : (
+                    <button
+                      onClick={() => toggle(b)}
+                      className={`rounded-lg px-3 py-1.5 text-xs ${
+                        b.is_active
+                          ? 'border border-[#3a332c] text-stone-300 hover:bg-[#1b1613]'
+                          : 'bg-[#c9a227] font-medium text-[#1a1409] hover:bg-[#dab43a]'
+                      }`}
+                    >
+                      {b.is_active ? 'Suspend' : 'Restore'}
+                    </button>
+                  )}
                 </div>
               </article>
             ))}

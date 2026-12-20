@@ -125,8 +125,13 @@ export async function resolveSession(token) {
        JOIN users u ON u.id = s.user_id
   LEFT JOIN user_businesses ub ON ub.user_id = u.id
   -- A suspended business drops out of the session's scope entirely, so every
-  -- read, write and socket room derived from it is closed in one place.
-  LEFT JOIN businesses b ON b.id = ub.business_id AND b.is_active
+  -- read, write and socket room derived from it is closed in one place. A
+  -- floor the owner has closed or paused does the same, through the same
+  -- join: it is a different act by a different person, but what it means to
+  -- everyone standing on the floor is identical, and doing it here rather
+  -- than in each route is why there is nothing to forget.
+  LEFT JOIN businesses b
+         ON b.id = ub.business_id AND b.is_active AND b.closed_at IS NULL
       WHERE s.token_hash = $1 AND s.expires_at > now() AND u.is_active
    GROUP BY s.id, s.last_seen_at, u.id, u.email, u.display_name, u.is_platform_owner`,
     [sha256(token)],
