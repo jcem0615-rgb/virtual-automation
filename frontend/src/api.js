@@ -161,6 +161,30 @@ export const api = {
   showProduct: (id) => request(`/api/products/${id}/show`, { method: 'POST' }),
   deleteProduct: (id) => request(`/api/products/${id}`, { method: 'DELETE' }),
 
+  // The people on the other end. A customer is one person across every
+  // thread they have, so their history reads as one story rather than as
+  // however many conversations the platforms happened to open.
+  customers: (businessId, { desk, q: search } = {}) => {
+    const params = new URLSearchParams();
+    if (businessId && businessId !== 'all') params.set('business_id', businessId);
+    if (desk) params.set('desk', desk);
+    if (search) params.set('q', search);
+    return request(`/api/customers?${params}`);
+  },
+  customer: (id) => request(`/api/customers/${id}`),
+  // Who will handle them. An owner's call, and a note of intent: it does not
+  // route a reply — the CRM desk still answers the inbox.
+  assignCustomer: (id, agentId) =>
+    request(`/api/customers/${id}/desk`, {
+      method: 'PUT', body: JSON.stringify({ agent_id: agentId }),
+    }),
+  unassignCustomer: (id) =>
+    request(`/api/customers/${id}/desk`, { method: 'DELETE' }),
+
+  // A desk's own two pages: what it has done, and whose it looks after.
+  agentHistory: (id) => request(`/api/agents/${id}/history`),
+  agentCustomers: (id) => request(`/api/agents/${id}/customers`),
+
   // The lines a floor can be opened for, and what each desk would know. Read
   // by the operator's Open-a-floor dialog; opening one is
   // `platform.addBusiness`, because only the operator may.

@@ -473,6 +473,9 @@ export default function App() {
               businessId={businessId}
               refreshKey={changed}
               isOwner={isOwnerHere}
+              /* The floor's desks, so a customer can be handed to one by
+                 name rather than by uuid. Scoped to the open office. */
+              agents={floorAgents}
               onSignedOut={signedOut}
             />
           </div>
@@ -662,6 +665,7 @@ export default function App() {
           agent={selectedAgent}
           approval={selectedApproval}
           onClose={() => setSelectedAgentId(null)}
+          onSignedOut={signedOut}
           canPause={(user.roles?.[selectedAgent.business_id] ?? null) === 'owner'}
           onApprove={(id) => act(() => api.approve(id))}
           onReject={(id, feedback, remember) => act(() => api.reject(id, feedback, remember))}

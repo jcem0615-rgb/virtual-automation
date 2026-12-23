@@ -29,6 +29,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/live.js` | Live selling: the basket, the monitor, the claims. |
 | `backend/business-lines.js` | The trades a floor can be opened for. |
 | `backend/notes.js` | The Secretary's book. Internal only — nothing here is sent. |
+| `backend/customers.js` | The person on the other end: their history, and whose they are. |
 | `backend/memory.js` | The office server: what each desk remembers between runs. |
 | `backend/setup.js` | Standing up a deployment that has no shell. Once, and never again. |
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
@@ -41,6 +42,8 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/ProductsPanel.jsx` | Catalogue, and which shops carry each item. |
 | `frontend/src/components/AccountsPanel.jsx` | Connected seller accounts, one per shop. |
 | `frontend/src/components/InboxPanel.jsx` | Buyer conversations. No calls: these platforms have none. |
+| `frontend/src/components/CustomersView.jsx` | The same inbox by person: one history, and who handles them. |
+| `frontend/src/components/AgentHistory.jsx` | A desk's own record: what it filed, and what became of it. |
 | `frontend/src/components/SalesPanel.jsx` | Orders, the money behind them, and the floor's rules. |
 | `frontend/src/components/LivePanel.jsx` | The yellow basket, the monitor, live claims. |
 | `frontend/src/components/NewOfficeDialog.jsx` | Opening a floor: the trade, its desks and their skills. Operator-only. |
@@ -379,6 +382,55 @@ the realtime path depends on triggers.
   AI *and* claiming to be a human, and `bot`, `robot`, `automated` and `human` are in the
   default `escalate_words` — so a buyer who asks who they are talking to gets a person
   rather than an answer from the thing they are asking about. Keep both halves.
+- **A customer is one person, and the identity rule is what makes that true or a
+  disaster.** `customers` exists because a buyer writing from a Shopee shop on Monday
+  and a Facebook page on Friday used to be two threads with nothing joining them.
+  Identity is `h:<buyer_handle>` where the platform gave one and `n:<lowercased name>`
+  where it did not, and the prefix is load-bearing: without it a buyer whose name
+  happens to equal somebody else's handle merges two strangers, and one person's whole
+  history appears under the other's. It is scoped to `(business_id, account_id)` as
+  well, because a handle is only unique inside the shop that issued it — the same
+  string on two marketplaces is two different people. `account_id` is nullable and
+  NULLs never compare equal, so the unique index COALESCEs it to the nil uuid or the
+  same handle gets in twice. `identityOf()` in `customers.js` and the backfill in
+  `schema.sql` spell out the same rule twice, once in JS and once in SQL; change one
+  and the other has to change with it.
+- **A customer is resolved where a conversation is created, which is one place.**
+  `POST /api/internal/conversations` is the only route that makes a thread, so it is
+  the only place that has to remember, and it does both in one transaction — a buyer
+  can never end up with a thread and no customer. The upsert takes the newest spelling
+  of the name, because a marketplace that starts sending "Maria Santos" instead of
+  "Maria S." is the same person telling us more. A thread filed before this existed
+  picks its customer up the next time that buyer writes (`COALESCE` on the conflict),
+  and the ones already in the database were backfilled by the schema.
+- **A customer is read, never sent.** Like a note and like memory, nothing here has a
+  channel, a recipient or a dispatch, and that is the whole reason it is safe to keep
+  without a gate. Replying to a customer is still the inbox, still a draft, still the
+  approval gate. If a customer row ever grows a way out, it stops being a record and
+  goes through the gate like everything else.
+- **Assigning a desk records an intention; it does not route anything.** `customers.agent_id`
+  is who the owner says looks after this person. The CRM desk still answers the inbox,
+  and `deskFor()` is untouched. The screen says so in as many words, because a control
+  that looks like routing and is not is worse than no control. It is an **owner's**
+  call, like pausing a desk or toggling a skill — a standing decision about how the
+  floor is run, not a judgement on one draft, which is what a reviewer is for. If this
+  ever starts *choosing* who replies, it has become routing and needs the thought
+  routing deserves.
+- **"A desk's customers" means two different things and they are never merged.**
+  `assigned` is who it was given, true the moment somebody decides it. `worked` is who
+  it has actually drafted for, read back out of the approvals it filed against their
+  threads. A desk can have plenty of one and none of the other. Merged into one list
+  the phrase would quietly mean neither, so `GET /api/agents/:id/customers` answers
+  with both and the UI prints them apart.
+- **A desk's tally is counted in SQL, not from the page.** `GET /api/agents/:id/history`
+  returns at most `limit` drafts, so counting the tally from those would report a busy
+  desk's most recent few and make it look better or worse than it is. The counts are a
+  separate aggregate over every approval the desk ever filed.
+- **An order has a name and no platform id, and the UI says which ones that makes
+  uncertain.** A customer's orders are the ones a thread names outright (certain) plus
+  the ones matching on name within the same shop (a guess). The guesses carry
+  `linked_by_thread: false` and are labelled on screen. Do not quietly promote the
+  guess: two buyers called Maria on one shop are two people.
 - **A note never leaves the building.** The Secretary desk's book (`notes.js`,
   `business_notes`) is the one part of this app that writes something and does not file an
   approval, and that is only safe because a note reaches nobody: there is no channel, no
@@ -1044,6 +1096,21 @@ deployment change; it is faster than finding out from a customer.
   in front of the room is still the seller's own plumbing. With either unset the claim is
   recorded `HELD` with `LIVE_CLAIM_NOT_ANSWERED` naming the variable — it must never read
   as a checkout that was sent.
+- A customer with no platform id is matched on their name alone, so two different
+  buyers called "Maria Santos" on the same shop with no handle between them are one
+  customer, and their histories are merged on screen. Every marketplace channel sends
+  a handle, so in practice this is the email channel and hand-filed threads; there is
+  nothing better to key on without asking a person to split them, which no screen does
+  yet.
+- A customer is per shop, deliberately, so one person who buys from a floor's Shopee
+  shop and messages its Facebook page is two customers with two histories. Merging
+  them would mean deciding that two platform ids are one human, which nothing here
+  can know. A "these are the same person" button is the obvious next step and has to
+  be a person's judgement, not a guess.
+- Assigning a customer to a desk is a note, not routing: nothing reads `agent_id` when
+  a reply is drafted. Making it route would mean `deskFor()` consulting the customer,
+  and then a removed or paused desk would need a fallback — which is a product
+  decision, not a refactor.
 - `connect_states` rows are swept only by their expiry index, not by a job.
 - Nothing schedules the daily record. `POST /api/internal/notes/daily` exists and is
   correct, but no workflow calls it, so a deployment that wants the book written every

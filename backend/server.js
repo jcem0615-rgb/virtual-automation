@@ -29,6 +29,7 @@ import {
 import { registerCommerce } from './commerce.js';
 import { registerUploads } from './uploads.js';
 import { registerNotes } from './notes.js';
+import { registerCustomers } from './customers.js';
 import { registerMemory, readMemory, rememberRejection } from './memory.js';
 import { registerSetup } from './setup.js';
 import { runDesk, modelConfigured, describeModel } from './desks.js';
@@ -4227,6 +4228,13 @@ const moduleContext = {
   liveWebhookUrl: () => N8N_LIVE_WEBHOOK_URL || N8N_DISPATCH_WEBHOOK_URL,
 };
 
+// First, and that is load-bearing: commerce.js's inbound-message route calls
+// `ctx.customers.resolveCustomer`, which this registration is what puts on
+// the context. Registering it after commerce would still work — the route
+// reads it per request, long after startup — but it would work by timing
+// rather than by construction, and the next module to reach for it at
+// registration time would break without anybody touching it.
+registerCustomers(app, moduleContext);
 registerCommerce(app, moduleContext);
 registerLive(app, moduleContext);
 registerUploads(app, moduleContext);

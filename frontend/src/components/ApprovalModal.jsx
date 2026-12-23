@@ -2,6 +2,7 @@
 // pending list. Approve / Reject / Emergency Pause all go through the REST
 // routes — this component never touches the socket.
 import { useEffect, useState } from 'react';
+import AgentHistory from './AgentHistory.jsx';
 
 const CHANNEL_LABEL = {
   email: 'Email',
@@ -11,7 +12,7 @@ const CHANNEL_LABEL = {
 
 export default function ApprovalModal({
   agent, approval, canPause = true, onClose, onApprove, onReject, onKill, onToggleSkill,
-  onRemoveDesk,
+  onRemoveDesk, onSignedOut,
 }) {
   const [feedback, setFeedback] = useState('');
   const [rejecting, setRejecting] = useState(false);
@@ -221,6 +222,15 @@ export default function ApprovalModal({
               </ul>
             </div>
           )}
+
+          {/* What this desk has done before today. Folded away: most clicks
+              on a desk are to approve what is in front of you, and the
+              record is a different question. */}
+          <AgentHistory
+            agentId={agent.id}
+            agentName={agent.name}
+            onSignedOut={onSignedOut}
+          />
 
           {error && (
             <p className="rounded-lg border border-red-900 bg-red-950/50 p-3 text-sm text-red-200">

@@ -152,7 +152,7 @@ export function registerCommerce(app, ctx) {
   const CONVERSATION_COLUMNS = `
     c.id, c.business_id, c.account_id, c.channel, c.external_id,
     c.buyer_name, c.buyer_handle, c.product_id, c.order_id, c.status,
-    c.last_message_at, c.unread, c.created_at,
+    c.last_message_at, c.unread, c.created_at, c.customer_id,
     acc.label AS account_label, acc.platform AS account_platform,
     p.name AS product_name, p.sku AS product_sku,
     p.price AS product_price, p.currency AS product_currency,
@@ -903,23 +903,39 @@ export function registerCommerce(app, ctx) {
     }
 
     const out = await tx(async (client) => {
+      // Who this is, before the thread, and inside the same transaction: a
+      // buyer must never end up with a conversation and no customer, or the
+      // history that reads across their threads would quietly miss one.
+      // This is the only place a conversation is created, so it is the only
+      // place that has to remember.
+      const customerId = await ctx.customers.resolveCustomer(client, {
+        businessId,
+        accountId,
+        handle: body.buyer_handle ?? null,
+        name: body.buyer_name ?? 'Buyer',
+      });
       const { rows } = await client.query(
         `INSERT INTO conversations
            (business_id, account_id, channel, external_id, buyer_name, buyer_handle,
-            product_id, status, last_message_at, unread)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'OPEN', now(), 1)
+            product_id, customer_id, status, last_message_at, unread)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OPEN', now(), 1)
          ON CONFLICT (account_id, channel, external_id)
            WHERE external_id IS NOT NULL
          DO UPDATE SET last_message_at = now(),
                        unread = conversations.unread + 1,
                        buyer_name = COALESCE(EXCLUDED.buyer_name, conversations.buyer_name),
+                       -- A thread opened before customers existed picks its
+                       -- customer up the next time the buyer writes.
+                       customer_id = COALESCE(conversations.customer_id,
+                                              EXCLUDED.customer_id),
                        status = CASE WHEN conversations.status = 'CLOSED'
                                      THEN 'OPEN' ELSE conversations.status END
          RETURNING id, business_id`,
         [businessId, accountId, channel, body.external_id ?? null,
          String(body.buyer_name ?? 'Buyer').slice(0, 200),
          body.buyer_handle ?? null,
-         body.product_id ? assertUuid(body.product_id, 'product_id') : null],
+         body.product_id ? assertUuid(body.product_id, 'product_id') : null,
+         customerId],
       );
       const conversation = rows[0];
       await client.query(

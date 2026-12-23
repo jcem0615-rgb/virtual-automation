@@ -863,6 +863,97 @@ CREATE UNIQUE INDEX IF NOT EXISTS conversations_external_idx
   ON conversations (account_id, channel, external_id) WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages (conversation_id, created_at);
 
+-- ------------------------------------------------------------- customers
+-- The person on the other end, as one row instead of several threads.
+--
+-- A buyer writes from a shop on Monday and a Facebook page on Friday and the
+-- app had two conversations and no idea they were the same person. This is
+-- that person: their threads hang off them, so their history reads as one
+-- story, and a desk can be given them to look after.
+--
+-- **Identity is the platform's own id where there is one.** `buyer_handle` is
+-- what Shopee or Meta calls them and it is stable; a display name is not, so
+-- it is only the fallback. The two can never collide because the prefix says
+-- which was used — 'h:' for a handle, 'n:' for a name — and without it a
+-- buyer literally named after somebody's handle would merge two strangers.
+--
+-- Scoped to the account as well as the business, because a handle is only
+-- unique within the shop that issued it: the same string on two marketplaces
+-- is two different people.
+CREATE TABLE IF NOT EXISTS customers (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  business_id   uuid NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+  account_id    uuid REFERENCES platform_accounts(id) ON DELETE SET NULL,
+  identity      text NOT NULL,
+  name          text NOT NULL DEFAULT 'Buyer',
+  -- The desk that will handle them. NULL means nobody has been given them
+  -- yet, which is not the same as nobody having worked for them: the desks
+  -- that have are read from the work itself, and a floor runs perfectly well
+  -- having never assigned anybody.
+  agent_id      uuid REFERENCES agents(id) ON DELETE SET NULL,
+  assigned_by   uuid REFERENCES users(id) ON DELETE SET NULL,
+  assigned_at   timestamptz,
+  note          text,
+  first_seen_at timestamptz NOT NULL DEFAULT now(),
+  last_seen_at  timestamptz NOT NULL DEFAULT now(),
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+-- account_id is nullable and NULLs never compare equal, so a plain unique
+-- index would let the same handle in twice on a floor with no account set.
+-- COALESCE to the nil uuid gives those rows something to collide on.
+CREATE UNIQUE INDEX IF NOT EXISTS customers_identity_idx
+  ON customers (business_id,
+                COALESCE(account_id, '00000000-0000-0000-0000-000000000000'::uuid),
+                identity);
+CREATE INDEX IF NOT EXISTS customers_business_idx
+  ON customers (business_id, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS customers_desk_idx ON customers (agent_id)
+  WHERE agent_id IS NOT NULL;
+
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS customer_id uuid
+  REFERENCES customers(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS conversations_customer_idx
+  ON conversations (customer_id, last_message_at DESC);
+
+DROP TRIGGER IF EXISTS customers_touch ON customers;
+CREATE TRIGGER customers_touch
+  BEFORE UPDATE ON customers
+  FOR EACH ROW EXECUTE FUNCTION touch_updated_at();
+
+-- Every conversation that pre-dates this table gets its customer, by the same
+-- rule the code uses, so the history is whole from the first day rather than
+-- starting now and leaving everything before it orphaned. Idempotent: it only
+-- touches rows that have no customer yet.
+DO $customers$
+BEGIN
+  INSERT INTO customers (business_id, account_id, identity, name,
+                         first_seen_at, last_seen_at)
+  SELECT c.business_id, c.account_id,
+         CASE WHEN COALESCE(c.buyer_handle, '') <> ''
+              THEN 'h:' || c.buyer_handle
+              ELSE 'n:' || lower(c.buyer_name) END,
+         min(c.buyer_name), min(c.created_at), max(c.last_message_at)
+    FROM conversations c
+   WHERE c.customer_id IS NULL
+   GROUP BY c.business_id, c.account_id,
+            CASE WHEN COALESCE(c.buyer_handle, '') <> ''
+                 THEN 'h:' || c.buyer_handle
+                 ELSE 'n:' || lower(c.buyer_name) END
+  ON CONFLICT DO NOTHING;
+
+  UPDATE conversations c SET customer_id = cu.id
+    FROM customers cu
+   WHERE c.customer_id IS NULL
+     AND cu.business_id = c.business_id
+     AND cu.account_id IS NOT DISTINCT FROM c.account_id
+     AND cu.identity = CASE WHEN COALESCE(c.buyer_handle, '') <> ''
+                            THEN 'h:' || c.buyer_handle
+                            ELSE 'n:' || lower(c.buyer_name) END;
+END
+$customers$;
+
 DROP TRIGGER IF EXISTS conversations_touch ON conversations;
 CREATE TRIGGER conversations_touch
   BEFORE UPDATE ON conversations

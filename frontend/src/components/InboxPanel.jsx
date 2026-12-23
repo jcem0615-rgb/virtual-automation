@@ -16,6 +16,7 @@
 // as such in the thread, so the two are never confused on screen.
 import { useCallback, useEffect, useState } from 'react';
 import { api, Unauthorized } from './../api.js';
+import CustomersView from './CustomersView.jsx';
 
 const CHANNEL_LABEL = {
   shopee_chat: 'Shopee chat',
@@ -45,7 +46,10 @@ const timeOf = (value) => new Date(value).toLocaleString('en-PH', {
   hour: '2-digit', minute: '2-digit',
 });
 
-export default function InboxPanel({ businessId, refreshKey, isOwner, onSignedOut }) {
+export default function InboxPanel({ businessId, refreshKey, isOwner, agents, onSignedOut }) {
+  // Threads or people: the same work from the two ends. Threads first,
+  // because working through what came in is what the inbox is for.
+  const [view, setView] = useState('threads');
   const [data, setData] = useState(null);
   const [channel, setChannel] = useState('all');
   const [openId, setOpenId] = useState(null);
@@ -205,7 +209,26 @@ export default function InboxPanel({ businessId, refreshKey, isOwner, onSignedOu
             </span>
           )}
         </h2>
-        <div className="flex min-w-0 flex-wrap gap-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
+          {/* The two ends of the same thing, so they sit together rather
+              than one of them becoming an eighth tab on a phone. */}
+          <span className="mr-1 inline-flex overflow-hidden rounded-full border border-slate-700">
+            {['threads', 'customers'].map((name) => (
+              <button
+                key={name}
+                onClick={() => setView(name)}
+                className={`px-2.5 py-1 text-[11px] capitalize ${
+                  view === name
+                    ? 'bg-slate-700 text-slate-100'
+                    : 'text-slate-400 hover:bg-slate-800'
+                }`}
+              >
+                {name}
+              </button>
+            ))}
+          </span>
+          {view === 'threads' && (
+          <>
           <button
             onClick={() => setChannel('all')}
             className={`rounded-full border px-2.5 py-1 text-[11px] ${
@@ -229,9 +252,23 @@ export default function InboxPanel({ businessId, refreshKey, isOwner, onSignedOu
               {CHANNEL_LABEL[name] ?? name}
             </button>
           ))}
+          </>
+          )}
         </div>
       </div>
 
+      {view === 'customers' && (
+        <CustomersView
+          businessId={businessId}
+          agents={agents}
+          isOwner={isOwner}
+          refreshKey={refreshKey}
+          onSignedOut={onSignedOut}
+        />
+      )}
+
+      {view === 'threads' && (
+      <>
       {/* The question every seller asks, answered before they go looking. */}
       {data?.calls?.supported === false && (
         <p className="border-b border-slate-800 bg-slate-950/60 px-4 py-2 text-[11px] text-slate-500">
@@ -536,6 +573,8 @@ export default function InboxPanel({ businessId, refreshKey, isOwner, onSignedOu
             </li>
           ))}
         </ul>
+      )}
+      </>
       )}
     </div>
   );
