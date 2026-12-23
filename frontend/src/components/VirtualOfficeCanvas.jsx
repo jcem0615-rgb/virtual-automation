@@ -185,6 +185,29 @@ Object.assign(FLOOR_THEMES, {
 // The wall runs along the top; everything below it is floor.
 const WALL_H = 118;
 
+// Floorboards. Real planks are a few metres long and laid with staggered
+// ends, so they are drawn one board at a time rather than as stripes.
+const PLANK_H = 22;
+const PLANK_MIN = 120;
+const PLANK_MAX = 340;
+const DAYLIGHT_BANDS = 22;
+
+/**
+ * Blend two packed RGB colours. Used to give every plank, and every lit
+ * face, its own shade rather than picking from a palette of three.
+ */
+function mix(a, b, k) {
+  const ar = (a >> 16) & 255; const ag = (a >> 8) & 255; const ab = a & 255;
+  const br = (b >> 16) & 255; const bg = (b >> 8) & 255; const bb = b & 255;
+  const r = Math.round(ar + (br - ar) * k);
+  const gr = Math.round(ag + (bg - ag) * k);
+  const bl = Math.round(ab + (bb - ab) * k);
+  return (r << 16) | (gr << 8) | bl;
+}
+
+/** Lighten or darken toward white or black: `shade(c, 0.2)`, `shade(c, -0.3)`. */
+const shade = (c, k) => (k >= 0 ? mix(c, 0xffffff, k) : mix(c, 0x000000, -k));
+
 const STATUS_STYLE = {
   IDLE: { ring: 0x64748b, label: '', text: '#94a3b8' },
   WORKING: { ring: 0x22d3ee, label: 'Working', text: '#67e8f9' },
@@ -216,7 +239,16 @@ const NUDGE_SPEED = 46;         // px per second
 const DESIGN_ROWS = [245, 450, 655];
 const DESIGN_COLS = [230, 442, 654, 866];
 
-const DEPTH = { floor: 0, furniture: 1, people: 5, labels: 12 };
+// Floor and the fixed fit-out are flat layers. Desks and people share one
+// band and are sorted within it by how far down the screen they stand, so a
+// person walking behind a desk goes behind its monitor and one walking in
+// front passes in front of it. Without that the figures read as stickers on
+// a picture of an office, which is the single thing that most gives a
+// top-down scene away.
+const DEPTH = { floor: 0, furniture: 1, scene: 5, labels: 12 };
+const DEPTH_SPAN = 20000;
+/** Sort key within the scene band: further down the screen is nearer. */
+const sortAt = (y) => DEPTH.scene + Phaser.Math.Clamp(y, 0, DEPTH_SPAN) / DEPTH_SPAN;
 
 /** A stable number per business, so a floor looks the same every time. */
 function seedOf(text) {
@@ -378,22 +410,82 @@ class OfficeScene extends Phaser.Scene {
     const t = this.theme;
     const g = this.keep(this.add.graphics()).setDepth(DEPTH.floor);
 
-    // Floorboards, running the length of the room, with a seam every plank
-    // and a few boards knocked slightly darker so it is not a flat fill.
+    // ---------------------------------------------------------- the boards
+    //
+    // A real floor is not a striped fill. Each plank is its own length and
+    // its own shade — timber varies board to board — and the butt joints are
+    // staggered, which is the single thing that most makes boards read as
+    // laid rather than printed. Everything is driven off `noise()`, so the
+    // same floor comes back identically on a redraw.
     g.fillStyle(t.floor, 1).fillRect(0, 0, this.W, this.H);
-    // A warm pool of daylight under the windows, falling off toward the back
-    // of the room, so the floor is not one flat colour.
-    for (let i = 0; i < 14; i += 1) {
-      g.fillStyle(0xffffff, 0.035 - i * 0.0024).fillRect(0, WALL_H + i * 12, this.W, 12);
+
+    for (let row = 0, y = WALL_H; y < this.H; row += 1, y += PLANK_H) {
+      // Where this row's joints fall. Offsetting each row by a different
+      // amount is what stops the ends lining up into a visible grid.
+      let x = -Math.floor(this.noise(row * 7.3) * PLANK_MAX);
+      while (x < this.W) {
+        const n = this.noise(row * 31.7 + x * 0.013);
+        const len = PLANK_MIN + Math.floor(n * (PLANK_MAX - PLANK_MIN));
+        const w = Math.min(len, this.W - x);
+
+        // Board colour: a blend between the two floor tones, so no two
+        // neighbours are quite the same and none is a pure swatch.
+        g.fillStyle(mix(t.floor, t.floorAlt, 0.15 + n * 0.7), 1);
+        g.fillRect(Math.max(0, x), y, w - (x < 0 ? -x : 0), PLANK_H);
+
+        // Grain: a couple of hairlines along the board, and the chamfer at
+        // its edges — light along the top, shadow along the bottom.
+        const grain = this.noise(x * 0.37 + row);
+        g.fillStyle(t.floorSeam, 0.10 + grain * 0.1);
+        g.fillRect(Math.max(0, x) + 4, y + 4 + Math.floor(grain * 9), w - 10, 1);
+        if (grain > 0.55) g.fillRect(Math.max(0, x) + 9, y + 13, w - 20, 1);
+        g.fillStyle(0xffffff, 0.05).fillRect(Math.max(0, x), y, w, 1);
+        g.fillStyle(t.floorSeam, 0.55).fillRect(Math.max(0, x), y + PLANK_H - 1, w, 1);
+        // The butt joint at the end of the board.
+        if (x > 0) g.fillStyle(t.floorSeam, 0.6).fillRect(x, y, 1, PLANK_H);
+        x += len;
+      }
     }
-    for (let y = WALL_H; y < this.H; y += 26) {
-      g.fillStyle(t.floorAlt, this.noise(y) > 0.62 ? 0.5 : 0.22).fillRect(0, y, this.W, 26);
-      g.fillStyle(t.floorSeam, 0.5).fillRect(0, y + 25, this.W, 1);
+
+    // -------------------------------------------------------- the daylight
+    //
+    // One light source, the glazing along the top, and everything in the
+    // room is lit and shadowed from it. The floor nearest the glass is
+    // brightest and it falls away with distance — the inverse square is
+    // overkill here, but the curve matters: a linear ramp reads as a
+    // gradient, a curved one reads as light.
+    for (let i = 0; i < DAYLIGHT_BANDS; i += 1) {
+      const k = i / DAYLIGHT_BANDS;
+      g.fillStyle(0xfff4dc, 0.14 * (1 - k) ** 2.2)
+        .fillRect(0, WALL_H + i * 10, this.W, 10);
     }
-    // Short seams across, so the boards look laid rather than striped.
-    g.fillStyle(t.floorSeam, 0.35);
-    for (let y = WALL_H; y < this.H; y += 26) {
-      for (let x = (y / 26) % 2 ? 90 : 210; x < this.W; x += 240) g.fillRect(x, y, 1.5, 26);
+    // The glazing is two runs with a pier between them, so the light that
+    // reaches the floor is two soft pools rather than one even wash. This is
+    // what stops the room looking evenly lit from nowhere.
+    const sill = WALL_H + 2;
+    for (const [cx, cw] of this.glassRuns()) {
+      for (let i = 0; i < 11; i += 1) {
+        const spread = 1 + i * 0.11;
+        g.fillStyle(0xfff6e2, 0.055 * (1 - i / 11) ** 1.7)
+          .fillRect(cx - (cw * spread) / 2, sill + i * 13, cw * spread, 13);
+      }
+    }
+    // Contact shadow where the wall meets the floor: dark and tight at the
+    // skirting, gone within a few centimetres. A flat band reads as paint.
+    for (let i = 0; i < 9; i += 1) {
+      g.fillStyle(0x1c1208, 0.17 * (1 - i / 9) ** 1.4)
+        .fillRect(0, WALL_H + i * 2, this.W, 2);
+    }
+
+    // ---------------------------------------------------- ceiling lights
+    // Daylight only reaches so far. Past that a real office is lit by the
+    // fittings overhead, and the giveaway that a room is lit by nothing is
+    // that the far end is as bright as the near one. Pools, not a wash.
+    for (const [lx, ly] of this.ceilingLights()) {
+      for (let i = 7; i >= 0; i -= 1) {
+        g.fillStyle(0xfff3d6, 0.016 + i * 0.002)
+          .fillEllipse(lx, ly, 150 + i * 46, 74 + i * 24);
+      }
     }
 
     this.drawWalls(g, t);
@@ -416,6 +508,34 @@ class OfficeScene extends Phaser.Scene {
       // looks like. Drawn after the greenery so nothing is planted over it.
       this.drawServer(this.W - 44, 474);
     }
+  }
+
+  /**
+   * Where the fittings hang. Spaced down the room between the desk rows, so
+   * the pools fall in the aisles rather than on the desks — which is where
+   * a sparky would actually put them.
+   */
+  ceilingLights() {
+    const out = [];
+    const rows = this.narrow ? this.aisleRows ?? [] : [360, 560, 700];
+    const cols = this.narrow ? [this.W / 2] : [this.W * 0.22, this.W * 0.5, this.W * 0.78];
+    for (const ly of rows) for (const lx of cols) out.push([lx, ly]);
+    return out;
+  }
+
+  /**
+   * Where the glass actually is, as [centre, width] pairs. The daylight on
+   * the floor is cast from these, so the pools line up with the windows
+   * instead of being a guess — and a narrow floor with one run gets one pool.
+   */
+  glassRuns() {
+    const inset = 28;
+    if (this.W < 700) return [[this.W / 2 - 20, this.W - inset * 2 - 90]];
+    const run = (this.W - inset * 2 - 150) / 2;
+    return [
+      [inset + run / 2, run],
+      [this.W - inset - run / 2, run],
+    ];
   }
 
   /**
@@ -460,27 +580,75 @@ class OfficeScene extends Phaser.Scene {
    * gets its light, so everything below is lit from the top.
    */
   drawWalls(g, t) {
-    // The wall itself, with a shadow where it meets the floor.
-    g.fillStyle(t.wall, 1).fillRect(0, 0, this.W, WALL_H);
-    g.fillStyle(t.wallDark, 1).fillRect(0, WALL_H - 10, this.W, 10);
-    g.fillStyle(0x000000, 0.22).fillRect(0, WALL_H, this.W, 14);
+    // ---------------------------------------------------------- the wall
+    // Painted plaster is not one flat colour: it is darker where it meets
+    // the ceiling and brighter where the daylight from the glazing washes
+    // across it. A single fill is the thing that makes a wall read as a
+    // coloured rectangle rather than a surface.
+    g.fillStyle(shade(t.wall, -0.1), 1).fillRect(0, 0, this.W, WALL_H);
+    for (let i = 0; i < 10; i += 1) {
+      g.fillStyle(0xffffff, 0.04 * (i / 10)).fillRect(0, i * (WALL_H / 10), this.W, WALL_H / 10);
+    }
+    // Skirting along the bottom, with its own top edge catching the light.
+    const skirt = WALL_H - 13;
+    g.fillStyle(shade(t.wall, 0.12), 1).fillRect(0, skirt, this.W, 13);
+    g.fillStyle(0xffffff, 0.16).fillRect(0, skirt, this.W, 2);
+    g.fillStyle(shade(t.wallDark, -0.15), 1).fillRect(0, WALL_H - 3, this.W, 3);
 
-    // Glazing: two runs of windows with mullions and a hint of outside.
-    // A narrow wall gets one run of glass with a pier left beside it: glaze
-    // the whole width and the picture and the clock below have nothing to
-    // hang on.
+    // -------------------------------------------------------- the glazing
+    // A window is a hole, so it is drawn as one: a reveal in shadow, the
+    // view through it, the glass over that, then the frame on top.
     const bays = this.W < 760
       ? [[36, Math.max(120, this.W - 170)]]
       : [[64, 400], [this.W - 470, 410]];
     for (const [x, w] of bays) {
-      g.fillStyle(t.frame, 1).fillRoundedRect(x - 6, 14, w + 12, WALL_H - 36, 4);
-      g.fillStyle(t.sky, 1).fillRect(x, 20, w, WALL_H - 48);
-      // Daylight falling down the glass.
-      g.fillStyle(0xffffff, 0.1).fillRect(x, 20, w, 16);
-      g.fillStyle(t.skyFar, 0.55).fillRect(x, WALL_H - 46, w, 18);
+      const top = 18;
+      const h = WALL_H - 50;
+
+      // The reveal: the thickness of the wall around the opening.
+      g.fillStyle(shade(t.wall, -0.3), 1).fillRoundedRect(x - 8, top - 6, w + 16, h + 12, 3);
+      g.fillStyle(shade(t.wall, -0.45), 1).fillRect(x - 4, top - 2, w + 8, 4);
+
+      // The view: sky graded from pale at the horizon to deeper overhead,
+      // with a skyline sitting on the sill. Flat blue glass is the tell.
+      for (let i = 0; i < 16; i += 1) {
+        g.fillStyle(mix(t.skyFar, t.sky, i / 15), 1)
+          .fillRect(x, top + (i * h) / 16, w, h / 16 + 1);
+      }
+      // Far-off buildings, the same every redraw because `noise` is seeded.
+      const base = top + h;
+      for (let bx = x; bx < x + w; ) {
+        const n = this.noise(bx * 0.07);
+        const bw = 18 + Math.floor(n * 34);
+        const bh = 10 + Math.floor(this.noise(bx * 0.11) * 26);
+        g.fillStyle(mix(t.skyFar, 0x5b6b7a, 0.45 + n * 0.3), 0.75)
+          .fillRect(bx, base - bh, Math.min(bw, x + w - bx), bh);
+        bx += bw + 3;
+      }
+      // Haze at the horizon, which is what puts the skyline at a distance.
+      g.fillStyle(0xffffff, 0.3).fillRect(x, base - 16, w, 16);
+
+      // The glass itself: a raking reflection across the pane, brightest at
+      // the top where the sky is in it.
+      g.fillStyle(0xffffff, 0.14).fillTriangle(x, top, x + w * 0.42, top, x, top + h);
+      g.fillStyle(0xffffff, 0.07).fillTriangle(x + w * 0.5, top, x + w * 0.78, top,
+        x + w * 0.2, top + h);
+      g.fillStyle(0xeaf4ff, 0.12).fillRect(x, top, w, 10);
+
+      // Frame: mullions and a transom, each with a lit edge so the bars sit
+      // in front of the glass instead of being painted on it.
       g.fillStyle(t.frame, 1);
-      for (let m = 1; m * 100 < w; m += 1) g.fillRect(x + m * 100 - 2, 20, 4, WALL_H - 48);
-      g.fillRect(x, 20 + (WALL_H - 48) / 2 - 2, w, 4);
+      const bar = (bx, by, bw2, bh2) => {
+        g.fillStyle(shade(t.frame, -0.25), 1).fillRect(bx, by, bw2, bh2);
+        g.fillStyle(shade(t.frame, 0.25), 1).fillRect(bx, by, bw2, 1.5);
+      };
+      for (let m = 1; m * 100 < w; m += 1) bar(x + m * 100 - 2, top, 4, h);
+      bar(x, top + h / 2 - 2, w, 4);
+      // The outer frame, and the sill it sits on.
+      g.lineStyle(5, t.frame, 1).strokeRoundedRect(x - 2.5, top - 2.5, w + 5, h + 5, 3);
+      g.lineStyle(0, 0, 0);
+      g.fillStyle(shade(t.frame, 0.3), 1).fillRect(x - 8, top + h + 3, w + 16, 5);
+      g.fillStyle(0x000000, 0.18).fillRect(x - 8, top + h + 8, w + 16, 3);
     }
 
     // A framed picture and a clock on the solid piece between the bays — or
@@ -489,17 +657,52 @@ class OfficeScene extends Phaser.Scene {
     const midX = bays.length > 1
       ? (bays[0][0] + bays[0][1] + bays[1][0]) / 2
       : Math.min(this.W - 46, pier[0] + pier[1] + 66);
-    g.fillStyle(t.frame, 1).fillRoundedRect(midX - 34, 26, 68, 46, 3);
+    // Hung on the wall, so it casts.
+    g.fillStyle(0x000000, 0.18).fillRoundedRect(midX - 31, 30, 68, 46, 3);
+    g.fillStyle(shade(t.frame, -0.1), 1).fillRoundedRect(midX - 34, 26, 68, 46, 3);
+    g.fillStyle(shade(t.frame, 0.3), 1).fillRect(midX - 34, 26, 68, 1.5);
     g.fillStyle(t.accent, 0.5).fillRect(midX - 29, 31, 58, 36);
-    g.fillStyle(t.wallDark, 1).fillCircle(midX, 92, 13);
-    g.fillStyle(0xf8fafc, 1).fillCircle(midX, 92, 10);
+    g.fillStyle(0xffffff, 0.12).fillTriangle(midX - 29, 31, midX - 4, 31, midX - 29, 67);
+    g.fillStyle(0x000000, 0.16).fillCircle(midX + 1, 94, 13);
+    g.fillStyle(shade(t.wallDark, -0.1), 1).fillCircle(midX, 92, 13);
+    g.fillStyle(0xf8fafc, 1).fillCircle(midX, 92, 10.5);
+    g.fillStyle(0x000000, 0.08).fillCircle(midX, 93.5, 9);
+    g.fillStyle(0xffffff, 1).fillCircle(midX, 91.5, 9);
     g.fillStyle(t.wallDark, 1).fillRect(midX - 1, 85, 2, 8).fillRect(midX, 91, 7, 2);
+    g.fillStyle(0x334155, 1).fillCircle(midX, 92, 1.5);
   }
 
   /** Noise with a stable value per coordinate, so a redraw looks the same. */
   noise(n) {
     const v = Math.sin((n + this.seed) * 12.9898) * 43758.5453;
     return v - Math.floor(v);
+  }
+
+  /**
+   * A round timber top — meeting table, coffee table, the one in the pantry.
+   * Grain running across it, a bevelled edge, and the ceiling light sitting
+   * in the polish. A single filled ellipse is what makes a table read as a
+   * brown hole in the floor.
+   */
+  timberTop(g, x, y, rw, rh, top, dark) {
+    // Thickness, as a second ellipse peeking out below the top.
+    g.fillStyle(shade(dark, -0.25), 1).fillEllipse(x, y + 7, rw, rh);
+    g.fillStyle(dark, 1).fillEllipse(x, y + 4, rw, rh);
+    g.fillStyle(top, 1).fillEllipse(x, y, rw, rh);
+    // Grain: arcs across the top, clipped to the ellipse by shrinking them.
+    for (let i = 1; i < 7; i += 1) {
+      const k = i / 7;
+      g.fillStyle(shade(top, -0.07), 0.5 - k * 0.25)
+        .fillEllipse(x, y - rh * 0.18 + k * rh * 0.5, rw * (1 - k * 0.14), 2);
+    }
+    // The bevel: lit along the edge nearest the glazing, dark at the far one.
+    g.lineStyle(2, shade(top, 0.22), 0.6).strokeEllipse(x, y - 1, rw - 3, rh - 3);
+    g.lineStyle(0, 0, 0);
+    // The ceiling light in the polish.
+    g.fillStyle(0xffffff, 0.09).fillEllipse(x - rw * 0.16, y - rh * 0.22,
+      rw * 0.42, rh * 0.26);
+    g.fillStyle(0xffffff, 0.05).fillEllipse(x + rw * 0.2, y + rh * 0.1,
+      rw * 0.24, rh * 0.14);
   }
 
   /** A box with a top face and a front face: the whole 2.5D trick. */
@@ -531,19 +734,70 @@ class OfficeScene extends Phaser.Scene {
    * big ones are trees in the corners, the small ones sit on a counter.
    */
   plant(g, x, y, scale = 1, dark = false) {
+    const k = scale;
     const leaf = dark ? FINISH.plantDark : FINISH.plant;
-    g.fillStyle(0x000000, 0.18).fillEllipse(x + 2, y + 9 * scale, 26 * scale, 9 * scale);
-    g.fillStyle(FINISH.potDark, 1).fillRoundedRect(x - 10 * scale, y - 2 * scale, 20 * scale, 16 * scale, 3);
-    g.fillStyle(FINISH.pot, 1).fillRoundedRect(x - 11 * scale, y - 4 * scale, 22 * scale, 7 * scale, 2);
-    g.fillStyle(FINISH.plantDark, 1);
-    g.fillCircle(x - 8 * scale, y - 10 * scale, 9 * scale);
-    g.fillCircle(x + 8 * scale, y - 9 * scale, 8 * scale);
-    g.fillStyle(leaf, 1);
-    g.fillCircle(x, y - 19 * scale, 11 * scale);
-    g.fillCircle(x - 10 * scale, y - 15 * scale, 7 * scale);
-    g.fillCircle(x + 10 * scale, y - 14 * scale, 6 * scale);
-    g.fillStyle(0xffffff, 0.08).fillCircle(x - 3 * scale, y - 23 * scale, 5 * scale);
+
+    // Shadow: the plant stands on the floor, so it is a tight ellipse under
+    // the pot, pushed away from the glazing like everything else.
+    g.fillStyle(0x1a1206, 0.16).fillEllipse(x + 2 * k, y + 10 * k, 30 * k, 10 * k);
+
+    // Pot: tapered, with a rim that catches the light and a shaded side.
+    g.fillStyle(FINISH.potDark, 1)
+      .fillTriangle(x - 10 * k, y - 2 * k, x + 10 * k, y - 2 * k, x + 7 * k, y + 14 * k);
+    g.fillStyle(FINISH.potDark, 1)
+      .fillTriangle(x - 10 * k, y - 2 * k, x - 7 * k, y + 14 * k, x + 7 * k, y + 14 * k);
+    g.fillStyle(FINISH.pot, 1)
+      .fillTriangle(x - 10 * k, y - 2 * k, x + 2 * k, y - 2 * k, x - 7 * k, y + 14 * k);
+    g.fillStyle(FINISH.pot, 1).fillRoundedRect(x - 11 * k, y - 5 * k, 22 * k, 6 * k, 2 * k);
+    g.fillStyle(0xffffff, 0.16).fillRect(x - 10 * k, y - 5 * k, 20 * k, 1.5 * k);
+    // Soil, so the stems come out of something.
+    g.fillStyle(0x4a3524, 1).fillEllipse(x, y - 3 * k, 17 * k, 4 * k);
+
+    // Foliage: leaves on stems rather than three circles. A leaf is a quad
+    // — narrow at the stem, widest past the middle, rounded at the tip —
+    // which is what stops it reading as a spike. A small plant gets fewer
+    // and rounder ones, or a desk pot turns into a green scribble.
+    const small = k < 0.6;
+    const leaves = small
+      ? [[-9, -9, -0.8, 1.25], [9, -8, 0.8, 1.2], [0, -15, 0, 1.4]]
+      : [[-13, -12, -0.9, 1.0], [13, -11, 0.9, 0.95], [-7, -21, -0.35, 1.1],
+         [8, -20, 0.4, 1.05], [0, -27, 0, 1.2], [-16, -4, -1.25, 0.8],
+         [15, -3, 1.25, 0.78]];
+
+    for (const [lx, ly, tilt, size] of leaves) {
+      const ex = x + lx * k;
+      const ey = y + ly * k;
+      if (!small) {
+        g.lineStyle(1.6 * k, FINISH.plantDark, 0.9);
+        g.beginPath(); g.moveTo(x, y - 4 * k); g.lineTo(ex, ey); g.strokePath();
+        g.lineStyle(0, 0, 0);
+      }
+      // Along the leaf, and across it.
+      const len = 11 * k * size;
+      const wide = 4.6 * k * size;
+      const ax = Math.cos(tilt - Math.PI / 2);
+      const ay = Math.sin(tilt - Math.PI / 2);
+      const px = Math.cos(tilt);
+      const py = Math.sin(tilt);
+      const tipX = ex + ax * len;
+      const tipY = ey + ay * len;
+      // Widest point is past halfway toward the tip, which is what makes a
+      // leaf rather than a diamond.
+      const midX = ex + ax * len * 0.55;
+      const midY = ey + ay * len * 0.55;
+      g.fillStyle(FINISH.plantDark, 1).fillTriangle(
+        ex, ey, midX + px * wide, midY + py * wide, tipX, tipY);
+      g.fillStyle(leaf, 1).fillTriangle(
+        ex, ey, midX - px * wide, midY - py * wide, tipX, tipY);
+      // The midrib, which reads as the fold down the middle.
+      g.lineStyle(1 * k, FINISH.plantDark, 0.55);
+      g.beginPath(); g.moveTo(ex, ey); g.lineTo(tipX, tipY); g.strokePath();
+      g.lineStyle(0, 0, 0);
+    }
+    // Light from the glazing catching the top of the canopy.
+    g.fillStyle(0xffffff, 0.1).fillEllipse(x - 2 * k, y - 26 * k, 16 * k, 6 * k);
   }
+
 
   /**
    * The lounge: a sofa and an armchair round a low table on a rug, with a
@@ -570,10 +824,8 @@ class OfficeScene extends Phaser.Scene {
     // Coffee table, with something on it.
     const tx = x + 142;
     const ty = y + 70;
-    g.fillStyle(0x000000, 0.16).fillEllipse(tx + 3, ty + 7, 76, 28);
-    g.fillStyle(FINISH.walnutDark, 1).fillEllipse(tx, ty + 5, 72, 26);
-    g.fillStyle(FINISH.walnut, 1).fillEllipse(tx, ty, 72, 26);
-    g.fillStyle(0xffffff, 0.06).fillEllipse(tx - 14, ty - 5, 30, 10);
+    g.fillStyle(0x1a1206, 0.16).fillEllipse(tx + 3, ty + 9, 78, 28);
+    this.timberTop(g, tx, ty, 72, 26, FINISH.walnut, FINISH.walnutDark);
     g.fillStyle(0xf1f5f9, 0.85).fillRoundedRect(tx - 24, ty - 6, 18, 11, 2);
     g.fillStyle(t.accent, 0.85).fillCircle(tx + 16, ty, 5);
 
@@ -583,10 +835,12 @@ class OfficeScene extends Phaser.Scene {
     g.fillStyle(0x000000, 0.14).fillRoundedRect(ax + 3, ay + 30, 48, 20, 8);
     g.fillStyle(FINISH.sofaDark, 1).fillRoundedRect(ax, ay, 48, 22, 7);
     g.fillStyle(FINISH.sofa, 1).fillRoundedRect(ax + 3, ay + 4, 42, 14, 6);
+    g.fillStyle(0xffffff, 0.12).fillRect(ax + 6, ay + 4, 36, 2);
     g.fillStyle(FINISH.sofaDark, 1)
       .fillRoundedRect(ax, ay + 16, 13, 34, 6)
       .fillRoundedRect(ax + 35, ay + 16, 13, 34, 6);
     g.fillStyle(FINISH.sofaLight, 1).fillRoundedRect(ax + 15, ay + 20, 18, 28, 5);
+    g.fillStyle(FINISH.sofaDark, 0.35).fillRect(ax + 17, ay + 33, 14, 1.5);
 
     // The sofa, nearest the viewer: a back, two arms and cushions between
     // them. A slab with a front face reads as a counter, not a seat.
@@ -596,6 +850,11 @@ class OfficeScene extends Phaser.Scene {
     g.fillStyle(0x000000, 0.16).fillRoundedRect(sx + 4, sy + 34, sw, 22, 8);
     g.fillStyle(FINISH.sofaDark, 1).fillRoundedRect(sx, sy, sw, 24, 7);
     g.fillStyle(FINISH.sofa, 1).fillRoundedRect(sx + 3, sy + 4, sw - 6, 15, 6);
+    // The back's top edge catches the light from the glazing, and the
+    // cushions are divided — one long pad reads as a bench.
+    g.fillStyle(0xffffff, 0.12).fillRect(sx + 6, sy + 4, sw - 12, 2);
+    g.fillStyle(FINISH.sofaDark, 0.5);
+    for (let i = 1; i < 3; i += 1) g.fillRect(sx + (sw / 3) * i, sy + 6, 1.5, 12);
     g.fillStyle(FINISH.sofaDark, 1)
       .fillRoundedRect(sx, sy + 18, 15, 36, 7)
       .fillRoundedRect(sx + sw - 15, sy + 18, 15, 36, 7);
@@ -629,8 +888,23 @@ class OfficeScene extends Phaser.Scene {
 
     // Upper cabinets, then the counter under them.
     this.box(g, x + 10, y - 6, w - 130, 22, 14, FINISH.cabinet, FINISH.cabinetDark, 3);
-    this.box(g, x + 10, y + 26, w - 130, 30, 18, FINISH.counter, FINISH.counterDark, 3);
-    g.fillStyle(FINISH.counterEdge, 1).fillRect(x + 10, y + 26, w - 130, 3);
+    // Splashback behind the run, then the worktop, then the cupboards under
+    // it. A single white slab is a kitchen only in a diagram.
+    const runW = w - 130;
+    g.fillStyle(shade(FINISH.counterDark, 0.25), 1).fillRect(x + 10, y + 18, runW, 10);
+    g.fillStyle(0xffffff, 0.14).fillRect(x + 10, y + 18, runW, 2);
+    this.box(g, x + 10, y + 26, runW, 30, 18, FINISH.counter, FINISH.counterDark, 3);
+    // The worktop's front edge, bright where the daylight reaches it.
+    g.fillStyle(FINISH.counterEdge, 1).fillRect(x + 10, y + 26, runW, 3);
+    g.fillStyle(0xffffff, 0.5).fillRect(x + 10, y + 54, runW, 2);
+    // Cupboard doors below, with handles — the rhythm is what reads as units.
+    for (let d = 0; d < Math.floor(runW / 56); d += 1) {
+      const dx = x + 16 + d * 56;
+      g.fillStyle(shade(FINISH.counterDark, -0.1), 0.6)
+        .fillRect(dx, y + 58, 50, 12);
+      g.fillStyle(0xffffff, 0.1).fillRect(dx, y + 58, 50, 1);
+      g.fillStyle(0x94a3b8, 0.9).fillRect(dx + 16, y + 62, 18, 2);
+    }
 
     // Espresso machine, a kettle, the sink and its tap.
     this.box(g, x + 26, y + 10, 34, 18, 14, 0x1f2937, 0x111827, 3);
@@ -649,9 +923,8 @@ class OfficeScene extends Phaser.Scene {
     // High table with stools, which is where people actually eat.
     const tx = x + 70;
     const ty = y + 92;
-    g.fillStyle(0x000000, 0.2).fillEllipse(tx + 3, ty + 8, 108, 36);
-    g.fillStyle(FINISH.walnutDark, 1).fillEllipse(tx, ty + 6, 104, 34);
-    g.fillStyle(FINISH.walnut, 1).fillEllipse(tx, ty + 2, 104, 34);
+    g.fillStyle(0x1a1206, 0.18).fillEllipse(tx + 3, ty + 12, 110, 36);
+    this.timberTop(g, tx, ty + 2, 104, 34, FINISH.walnut, FINISH.walnutDark);
     for (const dx of [-62, 62]) {
       g.fillStyle(0x000000, 0.18).fillEllipse(tx + dx + 2, ty + 6, 26, 12);
       g.fillStyle(FINISH.leatherDark, 1).fillEllipse(tx + dx, ty + 4, 26, 12);
@@ -688,10 +961,15 @@ class OfficeScene extends Phaser.Scene {
         .fillRoundedRect(x + dx - 12, y + dy + (dy < 0 ? -12 : 4), 24, 9, 3);
     }
 
-    g.fillStyle(0x000000, 0.22).fillEllipse(x + 4, y + 8, 212, 76);
-    g.fillStyle(FINISH.walnutDark, 1).fillEllipse(x, y + 5, 208, 74);
-    g.fillStyle(FINISH.walnut, 1).fillEllipse(x, y, 208, 74);
-    g.fillStyle(0xffffff, 0.05).fillEllipse(x - 30, y - 12, 90, 26);
+    // Pedestal, under the top: a table standing on nothing is the giveaway.
+    g.fillStyle(0x1a1206, 0.16).fillEllipse(x + 4, y + 30, 92, 28);
+    g.fillStyle(shade(FINISH.walnutDark, -0.3), 1).fillEllipse(x, y + 26, 78, 22);
+    g.fillStyle(shade(FINISH.walnutDark, -0.15), 1).fillRect(x - 15, y, 30, 26);
+    for (let i = 5; i >= 0; i -= 1) {
+      g.fillStyle(0x1a1206, 0.05 - i * 0.005)
+        .fillEllipse(x + 4 + i, y + 16 + i * 2, 220 + i * 10, 80 + i * 5);
+    }
+    this.timberTop(g, x, y, 208, 74, FINISH.walnut, FINISH.walnutDark);
 
     // What is on it: a laptop, papers, a carafe.
     g.fillStyle(0x1f2937, 1).fillRoundedRect(x - 56, y - 12, 34, 20, 2);
@@ -905,50 +1183,137 @@ class OfficeScene extends Phaser.Scene {
    */
   drawDesk(x, y) {
     const t = this.theme;
-    const g = this.keep(this.add.graphics()).setDepth(DEPTH.furniture);
+    // Two graphics, not one: the desk and its monitor stand at the far side
+    // and the chair at the near side, and a person sits between them. One
+    // object could only be wholly in front of a figure or wholly behind it.
+    const g = this.keep(this.add.graphics()).setDepth(sortAt(y + 12));
+    const front = this.keep(this.add.graphics()).setDepth(sortAt(y + 30));
 
-    // No rug under a desk: on boards it only reads as a grey slab. A soft
-    // pool of shadow is what actually lifts the furniture off the floor.
-    g.fillStyle(0x000000, 0.055).fillEllipse(x + 3, y + 16, 164, 62);
-
-    // Desk: top face, front face, and a shadow under it.
-    g.fillStyle(0x000000, 0.22).fillRoundedRect(x - 64, y + 2, 132, 22, 4);
-    g.fillStyle(t.deskDark, 1).fillRoundedRect(x - 66, y - 2, 132, 20, 4);
-    g.fillStyle(t.desk, 1).fillRoundedRect(x - 66, y - 16, 132, 22, 4);
-    g.fillStyle(0xffffff, 0.06).fillRect(x - 60, y - 13, 60, 3);
-    // A pedestal of drawers under one end.
-    g.fillStyle(t.deskDark, 1).fillRoundedRect(x + 26, y + 2, 38, 26, 3);
-    g.fillStyle(FINISH.brassDim, 0.8).fillRect(x + 34, y + 9, 22, 2).fillRect(x + 34, y + 19, 22, 2);
-
-    // Monitor: panel, screen, stand.
-    g.fillStyle(0x0a111d, 1).fillRoundedRect(x - 26, y - 46, 52, 28, 3);
-    g.fillStyle(t.screen, 0.75).fillRoundedRect(x - 22, y - 42, 44, 19, 2);
-    g.fillStyle(0xffffff, 0.18).fillRect(x - 19, y - 39, 22, 3);
-    g.fillStyle(0xffffff, 0.1).fillRect(x - 19, y - 33, 32, 2);
-    g.fillStyle(0xffffff, 0.1).fillRect(x - 19, y - 28, 26, 2);
-    g.fillStyle(0x1f2937, 1).fillRect(x - 4, y - 19, 8, 4);
-    g.fillStyle(0x334155, 1).fillRoundedRect(x - 12, y - 16, 24, 3, 1);
-
-    // Keyboard, notepad, a mug, a small plant.
-    g.fillStyle(0x2c3a52, 1).fillRoundedRect(x - 18, y - 9, 34, 8, 2);
-    g.fillStyle(0xe2e8f0, 0.9).fillRoundedRect(x - 46, y - 9, 16, 11, 1.5);
-    g.fillStyle(t.accent, 0.85).fillCircle(x - 54, y - 2, 4.5);
-    g.fillStyle(0xffffff, 0.25).fillCircle(x - 55, y - 3.5, 1.6);
-    this.plant(g, x + 48, y - 6, 0.34);
-
-    // Task chair seen from above: seat, back, five-star base.
-    g.fillStyle(0x000000, 0.2).fillEllipse(x + 2, y + 44, 36, 16);
-    g.fillStyle(FINISH.chairDark, 1).fillEllipse(x, y + 42, 34, 15);
-    g.fillStyle(FINISH.chair, 1).fillEllipse(x, y + 39, 34, 15);
-    g.fillStyle(FINISH.chairDark, 1).fillRoundedRect(x - 14, y + 44, 28, 10, 4);
-    g.fillStyle(0x475569, 1);
-    for (let i = 0; i < 5; i += 1) {
-      const a = (i / 5) * Math.PI * 2 + 0.3;
-      g.fillRect(x - 1.5 + Math.cos(a) * 9, y + 52 + Math.sin(a) * 5, 3, 3);
+    // ------------------------------------------------------------ shadow
+    //
+    // Cast away from the glazing, which is above: so it falls down the
+    // screen and a little right, and it is softest at its far edge. A
+    // symmetrical blob under the furniture is the thing that most makes a
+    // top-down scene look like stickers on a background.
+    // Tight and dark where the furniture meets the floor, fading fast —
+    // a wide even blob reads as a stain rather than a shadow.
+    for (let i = 5; i >= 0; i -= 1) {
+      g.fillStyle(0x1a1206, 0.055 - i * 0.006)
+        .fillEllipse(x + 3 + i * 0.8, y + 18 + i * 2, 142 + i * 9, 40 + i * 4);
     }
+
+    // -------------------------------------------------------------- legs
+    // Drawn before the top, so the top sits on them. Without legs a desk is
+    // a plank hovering over the floor.
+    g.fillStyle(shade(t.deskDark, -0.35), 1);
+    g.fillRect(x - 60, y + 14, 6, 16).fillRect(x + 54, y + 14, 6, 16);
+    g.fillStyle(0x0d0906, 0.3).fillRect(x - 60, y + 28, 6, 3)
+      .fillRect(x + 54, y + 28, 6, 3);
+
+    // --------------------------------------------------------- the desk
+    // Three faces: the top catching the light, the front edge in shade, and
+    // a thin dark underside so the board has thickness.
+    g.fillStyle(shade(t.deskDark, -0.25), 1).fillRoundedRect(x - 66, y + 4, 132, 6, 2);
+    g.fillStyle(t.deskDark, 1).fillRoundedRect(x - 66, y - 2, 132, 10, 3);
+    g.fillStyle(t.desk, 1).fillRoundedRect(x - 66, y - 16, 132, 20, 4);
+    // Grain along the top, and the lit front lip.
+    g.fillStyle(shade(t.desk, -0.1), 0.5);
+    for (let i = 0; i < 4; i += 1) {
+      g.fillRect(x - 60 + i * 3, y - 13 + i * 4, 118 - i * 7, 1);
+    }
+    g.fillStyle(0xffffff, 0.14).fillRect(x - 64, y - 15, 128, 2);
+    g.fillStyle(0xffffff, 0.07).fillRect(x - 64, y - 2, 128, 1);
+
+    // A pedestal of drawers under one end, with its own shadow line.
+    g.fillStyle(shade(t.deskDark, -0.3), 1).fillRoundedRect(x + 26, y + 4, 38, 26, 3);
+    g.fillStyle(t.deskDark, 1).fillRoundedRect(x + 26, y + 2, 38, 24, 3);
+    g.fillStyle(0x000000, 0.18).fillRect(x + 26, y + 13, 38, 1);
+    g.fillStyle(FINISH.brassDim, 0.85).fillRect(x + 36, y + 8, 18, 2)
+      .fillRect(x + 36, y + 19, 18, 2);
+    g.fillStyle(0xffffff, 0.12).fillRect(x + 36, y + 7, 18, 1);
+
+    // -------------------------------------------------------- the monitor
+    // Thin bezel, a screen that is actually lit, and the glow it throws onto
+    // the desk in front of it — a monitor that lights nothing reads as a
+    // picture of a monitor.
+    g.fillStyle(0x000000, 0.25).fillEllipse(x, y - 14, 54, 10);
+    g.fillStyle(0x11161f, 1).fillRoundedRect(x - 27, y - 48, 54, 31, 3);
+    g.fillStyle(0x070a10, 1).fillRoundedRect(x - 25, y - 46, 50, 26, 2);
+    g.fillStyle(t.screen, 0.9).fillRoundedRect(x - 24, y - 45, 48, 24, 2);
+    // What is on the screen: a header bar and a few lines of something.
+    g.fillStyle(0xffffff, 0.22).fillRect(x - 21, y - 42, 42, 4);
+    g.fillStyle(0xffffff, 0.13).fillRect(x - 21, y - 35, 30, 2.5);
+    g.fillStyle(0xffffff, 0.1).fillRect(x - 21, y - 30, 36, 2.5);
+    g.fillStyle(0xffffff, 0.1).fillRect(x - 21, y - 25, 24, 2.5);
+    // Glass: a diagonal sheen across the panel, and the spill below it.
+    g.fillStyle(0xffffff, 0.07).fillTriangle(x - 24, y - 21, x - 24, y - 45, x - 2, y - 45);
+    g.fillStyle(t.screen, 0.16).fillEllipse(x, y - 13, 70, 13);
+    g.fillStyle(t.screen, 0.1).fillEllipse(x, y - 10, 96, 16);
+    // Stand: neck and a weighted foot.
+    g.fillStyle(0x1b2230, 1).fillRect(x - 4, y - 19, 8, 6);
+    g.fillStyle(0x2b3444, 1).fillRoundedRect(x - 14, y - 15, 28, 4, 2);
+    g.fillStyle(0xffffff, 0.08).fillRect(x - 13, y - 15, 26, 1);
+
+    // ------------------------------------------------------ what is on it
+    // Keyboard with a lit edge, a notepad, a mug with a shadow, a plant.
+    g.fillStyle(0x000000, 0.2).fillRoundedRect(x - 17, y - 5, 34, 7, 2);
+    g.fillStyle(0x323c52, 1).fillRoundedRect(x - 18, y - 9, 34, 8, 2);
+    g.fillStyle(0x475167, 1).fillRect(x - 15, y - 7, 28, 1.5);
+    g.fillStyle(0xffffff, 0.1).fillRect(x - 18, y - 9, 34, 1);
+    g.fillStyle(0x000000, 0.16).fillRoundedRect(x - 44, y - 6, 16, 10, 1.5);
+    g.fillStyle(0xeef2f7, 0.95).fillRoundedRect(x - 46, y - 9, 16, 11, 1.5);
+    g.fillStyle(0xcbd5e1, 0.9).fillRect(x - 44, y - 5, 12, 1);
+    g.fillStyle(0x000000, 0.22).fillEllipse(x - 53, y + 1, 11, 5);
+    g.fillStyle(t.accent, 0.9).fillCircle(x - 54, y - 2, 4.5);
+    g.fillStyle(0xffffff, 0.3).fillCircle(x - 55.4, y - 3.6, 1.6);
+    g.fillStyle(shade(t.accent, -0.3), 0.8).fillEllipse(x - 54, y - 4.6, 8, 2.4);
+    this.plant(g, x + 48, y - 6, 0.34);
+    // The cable, which is the detail that says these things are plugged in.
+    g.lineStyle(1.5, 0x1b2230, 0.5);
+    g.beginPath();
+    g.moveTo(x + 2, y - 12);
+    g.lineTo(x + 14, y - 4);
+    g.lineTo(x + 20, y + 8);
+    g.strokePath();
+    g.lineStyle(0, 0, 0);
+
+    // ------------------------------------------------------- the chair
+    // A task chair from above: castors on a five-star base, a gas lift, a
+    // seat pad with a gap to the back, and armrests.
+    const cy = y + 42;
+    const c = front;
+    c.fillStyle(0x1a1206, 0.16).fillEllipse(x + 3, cy + 10, 52, 20);
+    // Base and castors.
+    c.fillStyle(0x3d4659, 1);
+    for (let i = 0; i < 5; i += 1) {
+      const a = (i / 5) * Math.PI * 2 + 0.45;
+      const ax = x + Math.cos(a) * 17;
+      const ay = cy + 9 + Math.sin(a) * 8;
+      c.lineStyle(4, 0x3d4659, 1);
+      c.beginPath(); c.moveTo(x, cy + 9); c.lineTo(ax, ay); c.strokePath();
+      c.lineStyle(0, 0, 0);
+      c.fillStyle(0x222a38, 1).fillCircle(ax, ay, 3.2);
+      c.fillStyle(0xffffff, 0.1).fillCircle(ax - 0.8, ay - 1, 1.2);
+    }
+    c.fillStyle(0x2b3444, 1).fillCircle(x, cy + 9, 5);
+    // Seat: a shadowed under-edge, the pad, and a highlight where the light
+    // from the windows catches its front.
+    c.fillStyle(FINISH.chairDark, 1).fillEllipse(x, cy + 3, 38, 17);
+    c.fillStyle(FINISH.chair, 1).fillEllipse(x, cy, 38, 17);
+    c.fillStyle(0xffffff, 0.07).fillEllipse(x, cy - 3, 30, 9);
+    // Backrest, standing up behind the seat with a gap under it.
+    c.fillStyle(shade(FINISH.chairDark, -0.2), 1)
+      .fillRoundedRect(x - 16, cy + 5, 32, 11, 5);
+    c.fillStyle(FINISH.chair, 1).fillRoundedRect(x - 16, cy + 3, 32, 10, 5);
+    c.fillStyle(0xffffff, 0.08).fillRect(x - 12, cy + 4, 24, 1.5);
+    // Armrests.
+    c.fillStyle(FINISH.chairDark, 1)
+      .fillRoundedRect(x - 23, cy - 3, 6, 12, 3)
+      .fillRoundedRect(x + 17, cy - 3, 6, 12, 3);
+
     // Handed back so the desk goes when its agent does — otherwise switching
     // floors would leave the old office's furniture behind.
-    return g;
+    return [g, front];
   }
 
   // --------------------------------------------------------- sync + people
@@ -1002,11 +1367,11 @@ class OfficeScene extends Phaser.Scene {
 
   /** The floor was rebuilt at another size, so this desk is somewhere else. */
   moveDesk(person, at) {
-    person.deskArt?.destroy();
+    for (const part of person.deskArt ?? []) part.destroy();
     person.desk = { ...at };
     person.deskArt = this.drawDesk(at.x, at.y);
-    person.seat = { x: at.x, y: at.y + 30 };
-    person.standSpot = { x: at.x + 56, y: at.y + 38 };
+    person.seat = { x: at.x, y: at.y + 44 };
+    person.standSpot = { x: at.x + 62, y: at.y + 40 };
     this.releaseSpot(person);
     this.applyStatus(person, person.data);
   }
@@ -1019,7 +1384,7 @@ class OfficeScene extends Phaser.Scene {
     const deskArt = this.drawDesk(desk.x, desk.y);
     // The figure: shadow, legs, torso, arms, head. Parts rotate at the joint,
     // which is why each limb has its origin at the top.
-    const body = this.add.container(desk.x, desk.y + 30).setDepth(DEPTH.people);
+    const body = this.add.container(desk.x, desk.y + 44).setDepth(sortAt(desk.y + 44));
     const shadow = this.add.ellipse(0, 20, 26, 8, 0x000000, 0.28);
     const legL = this.add.rectangle(-4, 4, 5, 15, TROUSERS).setOrigin(0.5, 0);
     const legR = this.add.rectangle(4, 4, 5, 15, TROUSERS).setOrigin(0.5, 0);
@@ -1057,9 +1422,9 @@ class OfficeScene extends Phaser.Scene {
       id: agent.id, data: agent, body, label, roleLabel, statusText, deskArt,
       parts: { legL, legR, armL, armR, torso, head, hair, marker, shadow },
       desk,
-      seat: { x: desk.x, y: desk.y + 30 },
-      standSpot: { x: desk.x + 56, y: desk.y + 38 },
-      pos: { x: desk.x, y: desk.y + 30 },
+      seat: { x: desk.x, y: desk.y + 44 },
+      standSpot: { x: desk.x + 62, y: desk.y + 40 },
+      pos: { x: desk.x, y: desk.y + 44 },
       target: null,
       path: [],            // remaining waypoints of the current route
       claim: null,         // the spot this person is holding
@@ -1081,7 +1446,7 @@ class OfficeScene extends Phaser.Scene {
 
   destroyPerson(person) {
     this.releaseSpot(person);
-    person.deskArt?.destroy();
+    for (const part of person.deskArt ?? []) part.destroy();
     person.body.destroy();
     person.label.destroy();
     person.roleLabel.destroy();
@@ -1279,6 +1644,10 @@ class OfficeScene extends Phaser.Scene {
     const front = DEPTH.labels + Math.round(person.pos.y) / 10000;
     person.label.setDepth(front);
     person.roleLabel.setDepth(front);
+    // The figure sorts against the furniture by where its feet are, so
+    // walking up the room takes somebody behind the desks and walking down
+    // brings them in front.
+    person.body.setDepth(sortAt(person.pos.y));
     person.statusText.setPosition(person.pos.x, person.pos.y - 46);
     parts.shadow.setVisible(!seated);
 

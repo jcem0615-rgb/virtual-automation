@@ -968,6 +968,35 @@ things stood in for are the outside world.
   two sets of words mixed together. Each person also carries a fixed `laneX` / `laneY` so
   no two route through the identical waypoint in the first place, and `edgeFor()` keeps
   everyone half a plate off the wall so a name never hangs over the edge.
+- **One light, and everything in the room agrees about it.** The glazing along
+  the top is the only source, so the daylight on the floor is cast from where
+  the glass actually is (`glassRuns()`, two pools on a wide floor and one on a
+  phone), it falls off on a curve rather than a ramp, and every shadow in the
+  room points away from it — down the screen and a little right. Past the
+  daylight the room is lit by fittings overhead (`ceilingLights()`), in pools
+  between the desk rows, because the thing that gives a drawn room away is the
+  far end being as bright as the near one. If a new object needs a shadow,
+  cast it the same way; a symmetrical blob underneath is what makes furniture
+  read as a sticker.
+- **People and furniture sort against each other by y.** `DEPTH.scene` is one
+  band and `sortAt(y)` places everything in it by how far down the screen it
+  stands, so somebody walking up the room goes behind the desks and somebody
+  walking down passes in front. A desk is two graphics for this reason, not
+  one: the desk and its monitor sort at the far edge, the chair at the near
+  one, and a person sits between them. A single object could only ever be
+  wholly in front of a figure or wholly behind it.
+- **A seat is on the near side of the desk, because the monitor faces us.**
+  `person.seat` is `desk.y + 44` — at the chair — not behind the screen. Put it
+  back up behind the desk and the agent is hidden by their own monitor, which
+  loses the one thing the floor is for: seeing who is at their desk.
+- **Surfaces are made of something.** `timberTop()` for a round wooden top,
+  the plank loop in `drawFloor()` for the boards, `mix()` and `shade()` for
+  everything else. Boards are laid one at a time with staggered butt joints
+  and a shade each; a window is a hole with a reveal, a view, glass and a
+  frame in that order; a worktop has a splashback, an edge and cupboards under
+  it. The rule behind all of it: one flat fill is what reads as a diagram, and
+  the fix is never a brighter colour, it is a second tone and an edge where
+  the light lands.
 - Phaser owns the canvas; React never re-renders it. Push data in through
   `scene.syncAgents(agents)`. To add a visual state, extend `applyStatus()` — that is
   also where a status decides what the figure *does* (sit at the desk, stand beside it,
