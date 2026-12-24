@@ -114,6 +114,29 @@ section('A temporary password opens the door and nothing else');
   check('…and now the floor opens', (await after('/api/state')).status === 200);
 }
 
+section('The invite form hands out a temporary password too');
+{
+  // Two routes give out a password the operator chose; both must mark it
+  // temporary, or the dashboard behaves differently depending on which form
+  // the operator happened to use.
+  const invited = await operator.post('/api/platform/users', {
+    email: 'invited@handover.test', display_name: 'Invited Reviewer',
+    business_id: sql(`SELECT id FROM businesses WHERE code='HAND_SALON'`),
+    role: 'reviewer',
+  });
+  check('the operator invites somebody', invited.status < 300, String(invited.status));
+  check('…and their password is temporary, exactly as at hand-over',
+    sql(`SELECT must_change_password FROM users WHERE email='invited@handover.test'`) === 't');
+  const them = await signIn('invited@handover.test', invited.body.password);
+  check('…so they are refused the floor until they set their own',
+    (await them('/api/state')).status === 403);
+  const set = await them.post('/api/auth/password',
+    { current_password: invited.body.password, new_password: 'invitees-own-password' });
+  check('…and then it opens', set.status === 200
+    && (await signIn('invited@handover.test', 'invitees-own-password')
+         .then((c) => c('/api/state'))).status === 200);
+}
+
 section('Forgotten: the form tells you nothing either way');
 {
   sql(`DELETE FROM login_attempts`);

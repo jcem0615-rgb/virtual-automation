@@ -10,7 +10,8 @@
 // That last one is the test worth having. It is easy to write a portal that
 // promises not to show tenant content and then adds a draft field to a
 // response six months later, so the check here is on the actual payloads.
-import { check, section, done, signIn, sql, num, bizId, resetData } from './lib.mjs';
+import { check, section, done, signIn, sql, num, bizId, resetData,
+         invited } from './lib.mjs';
 
 let invitedPassword = null;
 
@@ -198,9 +199,16 @@ section('Taking access away, and a live session going with it');
   // A real sign-in, not a hand-written row: the point of the rule is that a
   // cookie which worked a second ago stops working, and only a real session
   // can show that.
+  // A handed-over password is temporary, so the real first act is to set
+  // one's own; `invited()` does exactly that and hands back a live caller.
   const them = await signIn('newowner@test.ph', invitedPassword);
-  check('the invited owner can sign in and read their floor',
-    (await them('/api/state')).status === 200);
+  const settled = await them.post('/api/auth/password',
+    { current_password: invitedPassword, new_password: 'newowners-own-password' });
+  check('the invited owner sets their own password first', settled.status === 200,
+    String(settled.status));
+  invitedPassword = 'newowners-own-password';
+  const live = await signIn('newowner@test.ph', invitedPassword);
+  check('…and can then read their floor', (await live('/api/state')).status === 200);
 
   // All three of these routes go through `endAccess()`, and a *role change*
   // is one of them — so changing somebody owner → reviewer signs them out
@@ -219,7 +227,7 @@ section('Taking access away, and a live session going with it');
     num(`SELECT count(*) FROM sessions WHERE user_id='${victim}'`) === 0,
     `${beforeDemote} before, ${num(`SELECT count(*) FROM sessions WHERE user_id='${victim}'`)} after`);
   check('…so the cookie they were holding is turned away',
-    (await them('/api/state')).status === 401);
+    (await live('/api/state')).status === 401);
 
   // Sign in afresh, so the revoke is tested against a live session of its own
   // rather than one the role change already took.
@@ -245,10 +253,10 @@ section('Taking access away, and a live session going with it');
 section('Switching a whole account off is wider, and keeps the grants');
 {
   const floor = bizId('BIZ_TEST');
-  const made = await operator.post('/api/platform/users',
+  const { call: them, password: theirPassword } = await invited(operator,
     { email: 'offswitch@test.ph', display_name: 'Off', business_id: floor, role: 'owner' });
+  const made = { body: { password: theirPassword } };
   const off = sql(`SELECT id FROM users WHERE email='offswitch@test.ph'`);
-  const them = await signIn('offswitch@test.ph', made.body.password);
   check('they can sign in first', (await them('/api/state')).status === 200);
 
   const deactivate = await operator.patch(`/api/platform/users/${off}`,

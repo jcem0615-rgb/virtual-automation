@@ -7,7 +7,7 @@
 // sail past a test that only checked the floor had gone from the dashboard —
 // which is exactly the test somebody would naturally write.
 import { check, section, done, signIn, sql, num, bizId, deskId,
-         resetData, internal } from './lib.mjs';
+         resetData, internal, invited } from './lib.mjs';
 
 const scrub = () => sql(`
   DELETE FROM user_businesses WHERE business_id IN
@@ -22,11 +22,14 @@ const made = await operator.post('/api/platform/businesses',
   { code: 'BIZ_SHUT', name: 'Closing Shop', line: 'general',
     owner_email: 'shutfloor@test.ph', owner_name: 'Shut Floor Owner' });
 const floor = bizId('BIZ_SHUT');
-const invited = await operator.post('/api/platform/users', {
+// A handed-over password is temporary, so the owner sets their own before
+// anything else — which is what a real person does on their first visit.
+const handed = await invited(operator, {
   email: 'shutowner@test.ph', display_name: 'Shut Owner',
   business_id: floor, role: 'owner',
 });
-const owner = await signIn('shutowner@test.ph', invited.body.password);
+const ownerPassword = handed.password;
+const owner = handed.call;
 const crm = sql(`SELECT id FROM agents WHERE business_id='${floor}'
                   AND department='CRM' AND removed_at IS NULL`);
 
@@ -116,7 +119,7 @@ section('A closed floor is gone for everyone on it, at once');
       || ((await owner('/api/state')).body?.agents ?? []).length === 0,
     String((await owner('/api/state')).status));
   check('…and signing in again shows no floor',
-    await signIn('shutowner@test.ph', invited.body.password)
+    await signIn('shutowner@test.ph', ownerPassword)
       .then(async (c) => ((await c('/api/state')).body?.agents ?? []).length === 0,
             () => true));
 
@@ -154,7 +157,7 @@ section('Only the operator opens it again');
     sql(`SELECT status FROM subscriptions WHERE business_id='${floor}'`) === 'TRIAL',
     sql(`SELECT status FROM subscriptions WHERE business_id='${floor}'`));
 
-  const back = await signIn('shutowner@test.ph', invited.body.password);
+  const back = await signIn('shutowner@test.ph', ownerPassword);
   check('the owner has their floor back',
     ((await back('/api/state')).body?.agents ?? []).length === 11);
 
@@ -169,7 +172,7 @@ section('Closing for good is CANCELLED, and still deletes nothing');
     { reason: 'closed', confirm: 'Closing Shop' })
     .catch(() => ({ status: 0 }));
   // The owner's old cookie died with the first close; use a fresh one.
-  const fresh = await signIn('shutowner@test.ph', invited.body.password);
+  const fresh = await signIn('shutowner@test.ph', ownerPassword);
   const done2 = shut.status === 200 ? shut
     : await fresh.post(`/api/businesses/${floor}/close`,
         { reason: 'closed', confirm: 'Closing Shop' });

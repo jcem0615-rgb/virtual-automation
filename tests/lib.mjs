@@ -82,6 +82,32 @@ export const internal = async (path, init = {}) => {
 };
 internal.post = (p, b) => internal(p, { method: 'POST', body: JSON.stringify(b ?? {}) });
 
+/**
+ * Invite somebody and get them signed in and usable.
+ *
+ * Both routes that hand out a password the operator chose mark it temporary,
+ * so a freshly invited account is refused everything until it sets its own.
+ * That is the point of the feature, and it means a test that just signs in
+ * with the handed-over password gets a 403 — so this does what a real person
+ * does: signs in, sets their own password, and hands back a caller that
+ * works, plus the password it ended up with.
+ */
+export async function invited(operator, body) {
+  const made = await operator.post('/api/platform/users', body);
+  if (made.status >= 300) {
+    throw new Error(`invite failed: ${made.status} ${made.body?.error ?? ''}`);
+  }
+  const temporary = made.body.password;
+  const chosen = `chosen-${Math.random().toString(36).slice(2)}-pw`;
+  const first = await signIn(body.email, temporary);
+  const set = await first.post('/api/auth/password',
+    { current_password: temporary, new_password: chosen });
+  if (set.status !== 200) {
+    throw new Error(`could not clear the temporary password: ${set.status}`);
+  }
+  return { call: await signIn(body.email, chosen), password: chosen, made };
+}
+
 export const uuid = () => sql('SELECT gen_random_uuid()');
 export const bizId = (code) => sql(`SELECT id FROM businesses WHERE code='${code}'`);
 export const deskId = (code, dept) => sql(

@@ -3611,9 +3611,15 @@ app.post('/api/platform/users', wrap(async (req, res) => {
     throw err;
   });
   await grantBusiness(user.id, businessId, role);
+  // Same rule as handing a floor over: the operator chose this password, so
+  // it is temporary by definition and the account must set its own before
+  // it can do anything. Leaving it off here would mean the invite form and
+  // the new-office form handed out two different kinds of password, which
+  // is the sort of difference nobody remembers a month later.
+  await q('UPDATE users SET must_change_password = true WHERE id = $1', [user.id]);
 
   // The only time this password is ever readable.
-  res.status(201).json({ ok: true, user, password });
+  res.status(201).json({ ok: true, user, password, must_change_password: true });
 }));
 
 /**

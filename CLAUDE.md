@@ -35,7 +35,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
-| `tests/` | 520 checks against a real Postgres. `./up.sh` runs the lot. |
+| `tests/` | 525 checks against a real Postgres. `./up.sh` runs the lot. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -103,7 +103,7 @@ Schema changes do not re-apply to an existing volume. Either run the SQL by hand
 (`docker compose exec -T postgres psql -U office -d virtual_office < database/schema.sql`)
 or reset with `docker compose down -v`.
 
-**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 520 checks: it stands up
+**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 525 checks: it stands up
 its own Postgres on 5433, applies the schema and seed, starts the backend against mock
 platforms and runs each suite. `./up.sh gate.mjs` runs one. `tests/README.md` says what
 each covers and, as importantly, what they do not prove.
@@ -504,9 +504,12 @@ things stood in for are the outside world.
   business, so the one account most worth logging is the one that cannot be.
   Its own table, or a nullable column, is the fix when somebody wants it.
 - **A password somebody else chose is temporary, and the API says so.**
-  `users.must_change_password` is set when the operator hands a floor over and
-  again when they approve a reset — both cases where a person other than the
-  account holder has known the password. While it is set, an `app.use('/api')`
+  `users.must_change_password` is set by all three routes that hand out a
+  password the operator chose — opening a floor, inviting somebody onto one,
+  and approving a reset — because in every case a person other than the
+  account holder has known it. Setting it on two of the three would mean the
+  dashboard behaved differently depending on which form the operator happened
+  to use, which is the sort of difference nobody remembers a month later. While it is set, an `app.use('/api')`
   middleware refuses every route except `/api/auth/*`, so the account can sign
   in, read who it is, sign out and set a new password, and nothing else. It is
   a middleware rather than a check in the dashboard because a flag the screen
