@@ -1,6 +1,6 @@
 # The suites
 
-453 checks against a real Postgres. There are no mocks of our own code: the
+459 checks against a real Postgres. There are no mocks of our own code: the
 backend under test is the one that ships, talking to a real database, and the
 only things stood in for are the outside world — the marketplaces, Meta, the
 email provider and the model.

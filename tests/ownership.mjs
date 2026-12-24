@@ -22,9 +22,11 @@ const scrub = () => sql(`
     (SELECT id FROM businesses WHERE code IN ('BIZ_TEST','BIZ_FEW'));
   DELETE FROM user_businesses WHERE user_id IN
     (SELECT id FROM users WHERE email IN
-      ('newowner@test.ph','offswitch@test.ph','sneak@x.ph','usurper@x.ph','stranded@test.ph'));
+      ('newowner@test.ph','offswitch@test.ph','sneak@x.ph','usurper@x.ph','stranded@test.ph',
+       'blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph'));
   DELETE FROM users WHERE email IN
-    ('newowner@test.ph','offswitch@test.ph','sneak@x.ph','usurper@x.ph','stranded@test.ph');
+    ('newowner@test.ph','offswitch@test.ph','sneak@x.ph','usurper@x.ph','stranded@test.ph',
+     'blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph');
   DELETE FROM businesses WHERE code IN ('BIZ_TEST','BIZ_FEW');`);
 scrub();
 resetData();
@@ -70,6 +72,48 @@ section('There is exactly one operator, and no route makes a second');
   sql(`DELETE FROM user_businesses WHERE user_id =
          (SELECT id FROM users WHERE email='sneak@x.ph');
        DELETE FROM users WHERE email='sneak@x.ph';`);
+}
+
+section('An invited account always has a name to print');
+{
+  // The portal's form posts display_name as an empty string when nobody
+  // typed one. `??` does not catch that, so accounts used to arrive blank
+  // and the business profile printed an empty "Owner".
+  const blank = await operator.post('/api/platform/users', {
+    email: 'blankname@test.ph', display_name: '', business_id: elec, role: 'reviewer',
+  });
+  check('an account created with an empty name is accepted', blank.status < 300,
+    String(blank.status));
+  check('…and falls back to the email name rather than being blank',
+    sql(`SELECT display_name FROM users WHERE email='blankname@test.ph'`) === 'blankname',
+    `"${sql(`SELECT display_name FROM users WHERE email='blankname@test.ph'`)}"`);
+
+  const spaces = await operator.post('/api/platform/users', {
+    email: 'spaces@test.ph', display_name: '   ', business_id: elec, role: 'reviewer',
+  });
+  check('whitespace is treated as blank too', spaces.status < 300);
+  check('…same fallback',
+    sql(`SELECT display_name FROM users WHERE email='spaces@test.ph'`) === 'spaces');
+
+  const named = await operator.post('/api/platform/users', {
+    email: 'named@test.ph', display_name: 'Jenny Lim', business_id: elec, role: 'reviewer',
+  });
+  check('a real name is kept as typed', named.status < 300
+    && sql(`SELECT display_name FROM users WHERE email='named@test.ph'`) === 'Jenny Lim');
+
+  // The reason it matters: ownersOf() feeds the floor's profile card.
+  const owner2 = await operator.post('/api/platform/users', {
+    email: 'realowner@test.ph', display_name: '', business_id: elec, role: 'owner',
+  });
+  check('an owner invited with no name still prints something on the floor',
+    owner2.status < 300
+      && sql(`SELECT display_name FROM users WHERE email='realowner@test.ph'`).length > 0,
+    `"${sql(`SELECT display_name FROM users WHERE email='realowner@test.ph'`)}"`);
+
+  sql(`DELETE FROM user_businesses WHERE user_id IN (SELECT id FROM users
+         WHERE email IN ('blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph'));
+       DELETE FROM users WHERE email IN
+         ('blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph');`);
 }
 
 section('Only the operator opens a floor');

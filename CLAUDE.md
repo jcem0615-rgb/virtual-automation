@@ -35,7 +35,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
-| `tests/` | 453 checks against a real Postgres. `./up.sh` runs the lot. |
+| `tests/` | 459 checks against a real Postgres. `./up.sh` runs the lot. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -102,7 +102,7 @@ Schema changes do not re-apply to an existing volume. Either run the SQL by hand
 (`docker compose exec -T postgres psql -U office -d virtual_office < database/schema.sql`)
 or reset with `docker compose down -v`.
 
-**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 453 checks: it stands up
+**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 459 checks: it stands up
 its own Postgres on 5433, applies the schema and seed, starts the backend against mock
 platforms and runs each suite. `./up.sh gate.mjs` runs one. `tests/README.md` says what
 each covers and, as importantly, what they do not prove.

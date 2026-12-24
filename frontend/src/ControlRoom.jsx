@@ -593,6 +593,26 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
                 className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-3 py-2 text-stone-100 outline-none focus:border-[#c9a227]"
               />
             </label>
+            <label className="block text-sm">
+              <span className="text-stone-400">
+                Name <span className="text-stone-600">— optional</span>
+              </span>
+              <input
+                id="acct-name"
+                type="text"
+                value={accountForm.display_name}
+                onChange={(e) => setAccountForm({ ...accountForm, display_name: e.target.value })}
+                placeholder="Jenny Lim"
+                className="mt-1 w-full rounded-lg border border-[#3a332c] bg-[#0d0b0a] px-3 py-2 text-stone-100 outline-none focus:border-[#c9a227]"
+              />
+              {/* Left blank it becomes the part of the email before the @,
+                  which is a poor thing to print as the owner of a business
+                  but better than the nothing it used to be. */}
+              <span className="mt-1 block text-xs text-stone-600">
+                This is what the floor prints as its owner. Blank falls back
+                to the email name.
+              </span>
+            </label>
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="block text-sm">
                 <span className="text-stone-400">Business</span>

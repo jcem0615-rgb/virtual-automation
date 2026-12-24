@@ -352,7 +352,14 @@ export async function createUser({ email, password, displayName }) {
     `INSERT INTO users (email, password_hash, display_name)
      VALUES ($1, $2, $3)
      RETURNING id, email, display_name`,
-    [normalised, passwordHash, String(displayName ?? normalised.split('@')[0])],
+    // `??` alone was wrong here: the portal's form posts display_name as an
+    // empty string when nobody typed one, and '' is not nullish — so every
+    // account made there got a blank name, which the profile card then
+    // printed as an empty "Owner" that reads like a failed fetch. Falling
+    // back on anything blank, not only on absent, is what makes the name a
+    // name.
+    [normalised, passwordHash,
+      String(displayName ?? '').trim() || normalised.split('@')[0]],
   );
   return rows[0];
 }
