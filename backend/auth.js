@@ -127,6 +127,7 @@ export async function resolveSession(token) {
   const { rows } = await q(
     `SELECT s.id AS session_id, s.last_seen_at,
             u.id, u.email, u.display_name, u.is_platform_owner,
+            u.must_change_password,
             COALESCE(
               array_agg(b.id ORDER BY b.id) FILTER (WHERE b.id IS NOT NULL),
               '{}'
@@ -147,7 +148,8 @@ export async function resolveSession(token) {
   LEFT JOIN businesses b
          ON b.id = ub.business_id AND b.is_active AND b.closed_at IS NULL
       WHERE s.token_hash = $1 AND s.expires_at > now() AND u.is_active
-   GROUP BY s.id, s.last_seen_at, u.id, u.email, u.display_name, u.is_platform_owner`,
+   GROUP BY s.id, s.last_seen_at, u.id, u.email, u.display_name, u.is_platform_owner,
+            u.must_change_password`,
     [sha256(token)],
   );
   const row = rows[0];
@@ -168,6 +170,11 @@ export async function resolveSession(token) {
     email: row.email,
     displayName: row.display_name,
     isPlatformOwner: row.is_platform_owner,
+    // Set when somebody else chose this account's password — at hand-over
+    // and after a reset. While it is true the API refuses everything but
+    // signing out and setting a new one, so it is a gate rather than a hint
+    // the screen can be talked out of.
+    mustChangePassword: row.must_change_password === true,
     businessIds: row.business_ids,
     roles: row.roles ?? {},      // business_id -> 'owner' | 'reviewer'
   };
@@ -340,7 +347,16 @@ export function scopeFor(user, requested) {
 
 // ------------------------------------------------- operator-side helpers
 
-export async function createUser({ email, password, displayName }) {
+/**
+ * Make an account.
+ *
+ * `runner` lets a caller hand in a transaction client, so opening a floor
+ * and creating the person who runs it either both happen or neither does —
+ * a floor with no way in, and an account granted on a floor that rolled
+ * back, are both worse than the whole thing failing.
+ */
+export async function createUser({ email, password, displayName }, runner = null) {
+  const run = runner ? (text, params) => runner.query(text, params) : q;
   const normalised = String(email ?? '').trim().toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(normalised)) {
     throw new HttpError(400, 'a valid email is required');
@@ -348,7 +364,7 @@ export async function createUser({ email, password, displayName }) {
   const passwordHash = await hashPassword(password);
   // A duplicate email raises 23505 on users_email_lower_idx; the caller turns
   // that into a readable message rather than swallowing it here.
-  const { rows } = await q(
+  const { rows } = await run(
     `INSERT INTO users (email, password_hash, display_name)
      VALUES ($1, $2, $3)
      RETURNING id, email, display_name`,
@@ -368,8 +384,9 @@ export async function setPlatformOwner(userId, value = true) {
   await q('UPDATE users SET is_platform_owner = $2 WHERE id = $1', [userId, value]);
 }
 
-export async function grantBusiness(userId, businessId, role = 'reviewer') {
-  await q(
+export async function grantBusiness(userId, businessId, role = 'reviewer', runner = null) {
+  const run = runner ? (text, params) => runner.query(text, params) : q;
+  await run(
     `INSERT INTO user_businesses (user_id, business_id, role)
      VALUES ($1, $2, $3)
      ON CONFLICT (user_id, business_id) DO UPDATE SET role = EXCLUDED.role`,

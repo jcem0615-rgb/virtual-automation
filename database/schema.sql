@@ -863,6 +863,54 @@ CREATE UNIQUE INDEX IF NOT EXISTS conversations_external_idx
   ON conversations (account_id, channel, external_id) WHERE external_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS messages_thread_idx ON messages (conversation_id, created_at);
 
+-- ------------------------------------------- forced password changes
+-- A password somebody else chose for you is a temporary one, whoever they
+-- are. The operator hands an owner their first password and hands out a new
+-- one after a reset, so in both cases the account must change it before it
+-- can be used for anything — and that is enforced by the API refusing every
+-- other route while this is set, not by the screen asking nicely.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password boolean
+  NOT NULL DEFAULT false;
+
+-- ------------------------------------------------- password reset requests
+-- "I have forgotten my password", raised from the sign-in page by somebody
+-- who by definition cannot sign in, and answered by the platform operator.
+--
+-- **The identity document is the whole point, and it is why this table holds
+-- it rather than `uploads/`.** An upload there is served to anyone who knows
+-- its name, on purpose — a marketplace fetches product photos over plain
+-- HTTP with no session. That is right for a picture of a breaker and wrong
+-- for somebody's passport. Here the bytes sit in a column no unauthenticated
+-- route reads, and `resolve` deletes them: the operator keeps a record that
+-- they checked an ID, not the ID itself. A deployment that accumulates
+-- government identity documents has taken on a duty nobody asked it to.
+--
+-- `email` is stored as typed rather than as a user id on purpose: the form
+-- must behave identically for an address that exists and one that does not,
+-- or it becomes a way to find out who has an account here.
+CREATE TABLE IF NOT EXISTS password_reset_requests (
+  id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email         text NOT NULL,
+  user_id       uuid REFERENCES users(id) ON DELETE CASCADE,
+  business_id   uuid REFERENCES businesses(id) ON DELETE SET NULL,
+  status        text NOT NULL DEFAULT 'OPEN'
+                CHECK (status IN ('OPEN', 'APPROVED', 'REJECTED')),
+  note          text,                       -- what the person typed
+  id_kind       text,                       -- "passport", "driver's licence"
+  id_image      bytea,                      -- deleted the moment it is resolved
+  id_mime       text,
+  ip            text,
+  resolved_at   timestamptz,
+  resolved_by   uuid REFERENCES users(id) ON DELETE SET NULL,
+  resolved_note text,
+  created_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS reset_requests_open_idx
+  ON password_reset_requests (created_at DESC) WHERE status = 'OPEN';
+CREATE INDEX IF NOT EXISTS reset_requests_email_idx
+  ON password_reset_requests (lower(email), created_at DESC);
+
 -- ------------------------------------------------------------- customers
 -- The person on the other end, as one row instead of several threads.
 --

@@ -31,6 +31,13 @@ export default function NewOfficeDialog({ onClose, onOpened, create }) {
   // skills all expanded is a wall of text nobody reads before clicking Open.
   const [showing, setShowing] = useState(null);
   const [name, setName] = useState('');
+  // Who runs it. A floor is opened and handed over in one act now: one with
+  // nobody on it is one nobody can sign in to, and the operator holds no
+  // membership anywhere so cannot use it either.
+  const [ownerEmail, setOwnerEmail] = useState('');
+  const [ownerName, setOwnerName] = useState('');
+  // The temporary password, shown once when the floor opens.
+  const [handover, setHandover] = useState(null);
   const [line, setLine] = useState('retail');
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
@@ -58,12 +65,18 @@ export default function NewOfficeDialog({ onClose, onOpened, create }) {
       const result = await create({
         name,
         business_type: line,
+        owner_email: ownerEmail.trim(),
+        owner_name: ownerName.trim(),
         // Only sent when it is a real subset: with every desk ticked this
         // is the same request it always was.
         ...(desks && desks.size && desks.size < roster.length
           ? { departments: [...desks] } : {}),
       });
-      onOpened(result.business);
+      // Not closed yet: the password is readable exactly once and closing
+      // the dialog on it would lose the only copy there is.
+      setHandover({ business: result.business, owner: result.owner,
+        password: result.password });
+      setBusy(false);
     } catch (err) {
       setError(err.message);
       setBusy(false);
@@ -106,11 +119,41 @@ export default function NewOfficeDialog({ onClose, onOpened, create }) {
         <p className="mt-1 text-sm text-slate-400">
           A whole floor: the desks you pick, their skills, and the payment rules —
           with its own products, shops and buyers kept apart from every other
-          floor. It opens with nobody on it; give it an owner below.
+          floor — and the person who runs it, who gets a temporary password
+          you hand over yourself.
         </p>
 
         {error && <p className="mt-3 text-sm text-red-300">{error}</p>}
 
+        {/* Shown once, and the dialog stays open on it: this is the only
+            time the password is readable, so closing over it would lose it. */}
+        {handover && (
+          <div className="mt-4 space-y-3">
+            <div className="rounded-lg border border-emerald-900 bg-emerald-950/40 p-3">
+              <p className="text-sm text-emerald-200">
+                {handover.business?.name} is open.
+              </p>
+              <p className="mt-2 text-xs text-slate-400">Sign-in email</p>
+              <p className="font-mono text-sm text-slate-100">{handover.owner?.email}</p>
+              <p className="mt-2 text-xs text-slate-400">Temporary password</p>
+              <p className="font-mono text-base text-emerald-300">{handover.password}</p>
+              <p className="mt-2 text-[11px] text-slate-500">
+                Shown once — copy it now. Give it to them yourself; nothing is
+                emailed. They will have to set their own before they can use
+                the dashboard.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => { const b = handover.business; setHandover(null); onOpened(b); }}
+              className="w-full rounded-lg bg-sky-700 px-3 py-2 text-sm font-medium text-white hover:bg-sky-600"
+            >
+              I have copied it — done
+            </button>
+          </div>
+        )}
+
+        {!handover && (
         <form onSubmit={open} className="mt-4 space-y-3">
           <label className="block text-sm">
             <span className="text-slate-400">What is it called?</span>
@@ -121,6 +164,36 @@ export default function NewOfficeDialog({ onClose, onOpened, create }) {
               className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-slate-100 outline-none focus:border-sky-500"
             />
           </label>
+
+          {/* The owner is part of opening a floor, not a second step that
+              is easy to forget. */}
+          <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+            <p className="text-xs font-medium text-slate-300">Who runs it?</p>
+            <label className="mt-2 block text-sm">
+              <span className="text-slate-400">Their email — this is their sign-in</span>
+              <input
+                id="owner-email" type="email" required value={ownerEmail}
+                onChange={(e) => setOwnerEmail(e.target.value)}
+                placeholder="jenny@jlsalon.ph"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100 outline-none focus:border-sky-500"
+              />
+            </label>
+            <label className="mt-2 block text-sm">
+              <span className="text-slate-400">
+                Their name <span className="text-slate-600">— optional</span>
+              </span>
+              <input
+                id="owner-name" type="text" value={ownerName}
+                onChange={(e) => setOwnerName(e.target.value)}
+                placeholder="Jenny Lim"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-slate-100 outline-none focus:border-sky-500"
+              />
+            </label>
+            <p className="mt-2 text-[11px] text-slate-500">
+              A temporary password is generated and shown once when the floor
+              opens. They must change it before they can use the dashboard.
+            </p>
+          </div>
 
           <div className="block text-sm">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -267,7 +340,7 @@ export default function NewOfficeDialog({ onClose, onOpened, create }) {
 
           <div className="flex flex-wrap gap-2 pt-1">
             <button
-              disabled={busy || !name.trim() || !desks?.size}
+              disabled={busy || !name.trim() || !ownerEmail.trim() || !desks?.size}
               className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-500 disabled:opacity-50"
             >
               {busy ? 'Opening…' : 'Open it'}
@@ -280,6 +353,7 @@ export default function NewOfficeDialog({ onClose, onOpened, create }) {
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

@@ -23,7 +23,7 @@ const scrub = () => sql(`
   DELETE FROM user_businesses WHERE user_id IN
     (SELECT id FROM users WHERE email IN
       ('newowner@test.ph','offswitch@test.ph','sneak@x.ph','usurper@x.ph','stranded@test.ph',
-       'blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph'));
+       'blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph','sneaky@test.ph','smallfloor@test.ph','testfloor@test.ph'));
   DELETE FROM users WHERE email IN
     ('newowner@test.ph','offswitch@test.ph','sneak@x.ph','usurper@x.ph','stranded@test.ph',
      'blankname@test.ph','spaces@test.ph','named@test.ph','realowner@test.ph');
@@ -119,21 +119,26 @@ section('An invited account always has a name to print');
 section('Only the operator opens a floor');
 {
   const byOwner = await owner.post('/api/businesses',
-    { code: 'BIZ_NEW', name: 'Sneaky Shop', line: 'general' });
+    { code: 'BIZ_NEW', name: 'Sneaky Shop', line: 'general',
+      owner_email: 'sneaky@test.ph' });
   check('an owner cannot open another office', byOwner.status === 403,
     String(byOwner.status));
   check('…and is told who to ask, rather than getting a bare 404',
     /operator|ask/i.test(byOwner.body?.error ?? ''), byOwner.body?.error ?? '');
 
   const byOperator = await operator.post('/api/platform/businesses',
-    { code: 'BIZ_TEST', name: 'Test Floor', line: 'general' });
+    { code: 'BIZ_TEST', name: 'Test Floor', line: 'general',
+      owner_email: 'testfloor@test.ph', owner_name: 'Test Owner' });
   check('the operator opens one', byOperator.status < 300,
     `${byOperator.status} ${byOperator.body?.error ?? ''}`);
   const made = bizId('BIZ_TEST');
   check('…with its desks', num(`SELECT count(*) FROM agents WHERE business_id='${made}'`) === 11,
     sql(`SELECT count(*) FROM agents WHERE business_id='${made}'`));
-  check('…and nobody on it, because the operator has nobody to hand it to yet',
-    num(`SELECT count(*) FROM user_businesses WHERE business_id='${made}'`) === 0);
+  check('…and the owner it was opened with, because a floor nobody can sign '
+      + 'in to is no use to anyone',
+    num(`SELECT count(*) FROM user_businesses WHERE business_id='${made}'`) === 1);
+  check('…whose password is temporary from the start',
+    sql(`SELECT must_change_password FROM users WHERE email='testfloor@test.ph'`) === 't');
   check('…and a subscription row',
     num(`SELECT count(*) FROM subscriptions WHERE business_id='${made}'`) === 1);
 }
@@ -143,6 +148,7 @@ section('A floor can be opened with only the desks it asked for');
   const r = await operator.post('/api/platform/businesses', {
     code: 'BIZ_FEW', name: 'Small Floor', line: 'general',
     departments: ['Sales', 'CRM', 'Admin'],
+    owner_email: 'smallfloor@test.ph',
   });
   check('it opens', r.status < 300, `${r.status} ${r.body?.error ?? ''}`);
   const few = bizId('BIZ_FEW');

@@ -272,6 +272,39 @@ export default function App() {
     return <Login onSignedIn={(signedIn) => { setBusinessId('all'); setView('auto'); setUser(signedIn); }} />;
   }
 
+  // A password somebody else chose gets you this screen and nothing else.
+  // It comes before every other branch on purpose: the operator and a
+  // business owner are in the same position here, and the API refuses them
+  // both identically, so a dashboard that rendered first would only show
+  // its own failed requests.
+  if (user.mustChangePassword) {
+    return (
+      <div className="flex min-h-full items-center justify-center bg-slate-950 p-4">
+        <div className="w-full max-w-sm text-center">
+          <h1 className="text-lg font-semibold text-slate-100">
+            Set your own password
+          </h1>
+          <p className="mt-2 text-sm text-slate-400">
+            You were given a temporary one. Choose your own before going on —
+            whoever handed it over knows it, and until this is done the rest
+            of the dashboard is closed to you.
+          </p>
+        </div>
+        <PasswordDialog
+          email={user.email}
+          forced
+          onClose={() => window.location.reload()}
+          /* A reload rather than clearing the flag in state: while the
+             password was temporary every request was refused, so the app
+             holds no businesses, no agents and no queue. Flipping one
+             boolean would render a dashboard with nothing in it and a "no
+             office is open for you" that is not true. */
+          onChanged={() => {}}
+        />
+      </div>
+    );
+  }
+
   // A platform operator lands in the control room. They only reach a floor if
   // some business has actually granted them an account on it.
   // Suspending a business removes it from its own people's scope, so an

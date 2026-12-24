@@ -42,6 +42,7 @@ import {
   roleFor, requireOwner, requirePlatformOwner, createUser, grantBusiness,
   revokeBusiness, setUserActive, dropSessions,
   hashPassword, verifyPassword, destroyOtherSessions,
+  checkThrottle, noteFailure,
 } from './auth.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
@@ -79,7 +80,13 @@ const corsOptions = process.env.CORS_ORIGIN
   ? { origin: process.env.CORS_ORIGIN.split(',').map((s) => s.trim()), credentials: true }
   : { origin: false };
 app.use(cors(corsOptions));
-app.use(express.json({ limit: '1mb' }));
+// 1 MB is right for JSON and far too small for a photograph of a passport,
+// so the one route that takes one is skipped here and parses itself with a
+// larger cap. Raising the limit for everything instead would let any route
+// be posted eight megabytes.
+const bodyParser = express.json({ limit: '1mb' });
+app.use((req, res, next) => (
+  req.path === '/api/auth/forgot' ? next() : bodyParser(req, res, next)));
 app.disable('x-powered-by');
 
 const server = http.createServer(app);
@@ -473,7 +480,11 @@ app.post('/api/auth/password', wrap(async (req, res) => {
   // hashPassword() is the one place the rules live; a short password is
   // refused here with its own words.
   const hash = await hashPassword(next);
-  await q('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, user.id]);
+  // Clearing the flag is the whole point of the forced change: without it
+  // the account sets a password it chose and is still refused everywhere,
+  // which is a locked-out account rather than a secured one.
+  await q(`UPDATE users SET password_hash = $1, must_change_password = false
+            WHERE id = $2`, [hash, user.id]);
 
   // Everything else signed in as this account is turned out, but not the
   // cookie that asked.
@@ -481,6 +492,94 @@ app.post('/api/auth/password', wrap(async (req, res) => {
 
   res.json({ ok: true, changed: true });
 }));
+
+/**
+ * "I have forgotten my password."
+ *
+ * Raised by somebody who by definition cannot sign in, so it is one of the
+ * three unauthenticated routes in the app — and that shapes all of it.
+ *
+ * **It answers the same whatever you type.** An address with an account and
+ * one without get the identical reply, because a form that says "no such
+ * account" is a way to find out who has one. Nothing is revealed and
+ * nothing is sent; the operator is the one who finds out.
+ *
+ * **It takes a photograph of an identity document**, because the operator
+ * has to decide whether the person asking really runs that business, and an
+ * email address alone is not evidence of anything. The bytes go in the
+ * database rather than `uploads/`: an upload there is readable by anyone
+ * who knows its name, deliberately, since marketplaces fetch product photos
+ * over plain HTTP with no session. That is right for a picture of a breaker
+ * and wrong for somebody's passport. Here only the operator can read it,
+ * and resolving the request deletes it — they keep a record that they
+ * checked an ID, not the ID.
+ *
+ * **It is throttled on the same table as sign-in**, because a form that
+ * anyone can post to is a way to fill the operator's queue with rubbish, or
+ * to fill the database with images.
+ */
+app.post('/api/auth/forgot',
+  // The rest of the API takes 1 MB, which is right for JSON and far too
+  // small for a photograph of a passport. This route gets its own parser so
+  // the cap is ours to explain rather than express's to reject as a 500.
+  express.json({ limit: '8mb' }),
+  wrap(async (req, res) => {
+  const email = String(req.body?.email ?? '').trim().toLowerCase();
+  const note = String(req.body?.note ?? '').trim().slice(0, 1000);
+  const idKind = String(req.body?.id_kind ?? '').trim().slice(0, 60);
+  const image = String(req.body?.id_image ?? '');
+
+  // Same answer every time, decided before anything is looked up.
+  const answered = () => res.json({
+    ok: true,
+    filed: true,
+    message: 'If that address has an account, the platform operator has your '
+      + 'request and will be in touch. They check the ID themselves — nothing '
+      + 'is sent by email.',
+  });
+
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    throw new HttpError(400, 'a valid email is required');
+  }
+
+  // Ten a quarter-hour from one address and IP, the same ceiling sign-in
+  // has and on the same table, so a flood cannot reach the operator.
+  const locked = await checkThrottle(`forgot:${email}`, req.ip);
+  if (locked) {
+    throw new HttpError(429, 'too many requests — wait a few minutes and try again');
+  }
+  await noteFailure(`forgot:${email}`, req.ip);
+
+  // A data URL from a file input, capped so the column cannot be used as
+  // free storage. 6 MB of base64 is roughly a 4.5 MB photograph.
+  let bytes = null;
+  let mime = null;
+  if (image) {
+    if (image.length > 6_000_000) {
+      throw new HttpError(413, 'that picture is too large — under 4 MB please');
+    }
+    const match = /^data:(image\/(?:png|jpe?g|webp|heic));base64,(.+)$/i.exec(image);
+    if (!match) throw new HttpError(400, 'the ID must be a PNG, JPEG or WebP picture');
+    mime = match[1].toLowerCase();
+    bytes = Buffer.from(match[2], 'base64');
+    if (!bytes.length) throw new HttpError(400, 'that picture did not arrive');
+  }
+
+  const { rows: found } = await q(
+    'SELECT id FROM users WHERE lower(email) = $1 AND is_active', [email]);
+
+  // Filed either way, so the timing and the answer do not differ. A request
+  // for an address with no account is still recorded: the operator wants to
+  // know somebody is trying, and it is the only place that would show it.
+  await q(
+    `INSERT INTO password_reset_requests
+       (email, user_id, note, id_kind, id_image, id_mime, ip)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [email, found[0]?.id ?? null, note || null, idKind || null, bytes, mime,
+     String(req.ip ?? '').slice(0, 60)],
+  );
+  answered();
+  }));
 
 app.get('/api/auth/me', wrap(async (req, res) => {
   const user = await resolveSession(readCookie(req.headers.cookie, COOKIE_NAME));
@@ -494,6 +593,7 @@ function publicUser(user) {
     email: user.email,
     displayName: user.displayName,
     isPlatformOwner: user.isPlatformOwner === true,
+    mustChangePassword: user.mustChangePassword === true,
     roles: user.roles ?? {},
   };
 }
@@ -635,6 +735,31 @@ async function readBusinesses(user) {
     owners: owners[b.id] ?? [],
   }));
 }
+
+/**
+ * A temporary password gets you exactly one thing: the screen that changes
+ * it.
+ *
+ * The operator chooses the password when they hand a floor over and again
+ * when they reset one, so in both cases somebody other than the account
+ * holder has known it. Until it is changed the account can sign in, read
+ * who it is, sign out, and set a new password — and nothing else.
+ *
+ * This is a middleware rather than a check in the dashboard because a flag
+ * the screen respects is not a gate. `/api/auth/*` is deliberately outside
+ * it: that is where the change itself lives, and locking somebody out of
+ * the one route that would free them is a loop.
+ */
+app.use('/api', wrap(async (req, res, next) => {
+  if (req.path.startsWith('/auth/') || req.path === '/health'
+      || req.path.startsWith('/internal/')) return next();
+  const user = await resolveSession(readCookie(req.headers.cookie, COOKIE_NAME));
+  if (user?.mustChangePassword) {
+    throw new HttpError(403, 'set your own password before going on',
+      'must_change_password');
+  }
+  return next();
+}));
 
 // Everything below needs a session.
 app.use('/api/businesses', requireUser);
@@ -3186,15 +3311,53 @@ app.post('/api/platform/businesses', wrap(async (req, res) => {
   // making the operator invent a code to use it would be a worse portal.
   // Given one, it is used as given and a clash is a 409; left out, it is
   // derived from the name and a clash just takes the next spelling.
+  // A floor opens with the person who runs it, because a floor with nobody
+  // on it is a floor nobody can sign in to — and the operator holds no
+  // membership anywhere, so they cannot use it either. Opening one and
+  // handing it over used to be two steps and one of them was easy to
+  // forget; now the owner's details are part of opening it.
+  const ownerEmail = String(req.body?.owner_email ?? '').trim().toLowerCase();
+  const ownerName = String(req.body?.owner_name ?? '').trim();
+  if (!ownerEmail) throw new HttpError(400, 'the business owner\u2019s email is required');
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(ownerEmail)) {
+    throw new HttpError(400, 'that is not a valid email for the owner');
+  }
+  const { rows: clash } = await q('SELECT 1 FROM users WHERE lower(email) = $1',
+    [ownerEmail]);
+  if (clash[0]) {
+    throw new HttpError(409,
+      'an account already uses that email — open the floor without them and '
+      + 'add them to it instead');
+  }
+
+  // Generated, never taken from the request: one that arrived in a body is
+  // already in a shell history and a proxy log.
+  const ownerPassword = crypto.randomBytes(12).toString('base64url');
+
   let business = null;
+  let owner = null;
   let lastError = null;
   for (let attempt = 0; attempt < (given ? 1 : 12) && !business; attempt += 1) {
     const code = given || codeFromName(name, attempt);
     try {
-      business = await tx((client) => openFloor(client, {
-        code, name, businessType, timezone, currency,
-        createdBy: req.user.id, departments,
-      }));
+      business = await tx(async (client) => {
+        const floor = await openFloor(client, {
+          code, name, businessType, timezone, currency,
+          createdBy: req.user.id, departments,
+        });
+        // Same transaction: a floor that exists with no way in, or an
+        // account grated on a floor that rolled back, are both worse than
+        // the whole thing failing.
+        owner = await createUser({
+          email: ownerEmail, password: ownerPassword, displayName: ownerName,
+        }, client);
+        await grantBusiness(owner.id, floor.id, 'owner', client);
+        // The operator chose this password, so it is temporary by
+        // definition — the owner changes it before they can do anything.
+        await client.query(
+          'UPDATE users SET must_change_password = true WHERE id = $1', [owner.id]);
+        return floor;
+      });
     } catch (err) {
       if (err.code !== '23505') throw err;
       lastError = err;
@@ -3206,12 +3369,127 @@ app.post('/api/platform/businesses', wrap(async (req, res) => {
       { detail: lastError?.detail });
   }
 
-  // The floor is opened with nobody on it, on purpose: the operator holds no
-  // membership anywhere, so there is no account to hand it to yet. Giving it
-  // an owner is the next step and its own deliberate act — POST
-  // /api/platform/users, which is the only route in the app that puts a
-  // person on a business.
-  res.status(201).json({ ok: true, business, line: businessLine(businessType) });
+  // The password is readable exactly here and never again: it is not stored
+  // in clear anywhere, and `/api/platform/users` is the same. Hand it over
+  // and the owner is made to change it at first sign-in.
+  res.status(201).json({
+    ok: true,
+    business,
+    line: businessLine(businessType),
+    owner: { ...owner, must_change_password: true },
+    password: ownerPassword,
+  });
+}));
+
+// ------------------------------------------------- password reset requests
+//
+// Somebody who cannot sign in asked for help, and the operator is the one
+// who decides. There is no email in this stack and no automatic reset: a
+// person looks at an identity document, satisfies themselves, and hands
+// over a temporary password out of band.
+
+/** The queue. The ID image is never in this payload — only whether there is
+ *  one — so a list of requests is not a list of passports. */
+app.get('/api/platform/reset-requests', wrap(async (req, res) => {
+  const status = String(req.query.status ?? 'OPEN').toUpperCase();
+  if (!['OPEN', 'APPROVED', 'REJECTED', 'ALL'].includes(status)) {
+    throw new HttpError(400, 'unknown status');
+  }
+  const { rows } = await q(
+    `SELECT r.id, r.email, r.status, r.note, r.id_kind, r.ip,
+            r.created_at, r.resolved_at, r.resolved_note,
+            r.id_image IS NOT NULL AS has_id,
+            u.display_name, u.is_active,
+            r.user_id IS NOT NULL AS account_exists,
+            COALESCE(
+              (SELECT string_agg(b.name || ' (' || ub.role || ')', ', ')
+                 FROM user_businesses ub JOIN businesses b ON b.id = ub.business_id
+                WHERE ub.user_id = r.user_id), '') AS floors,
+            v.email AS resolved_by_email
+       FROM password_reset_requests r
+       LEFT JOIN users u ON u.id = r.user_id
+       LEFT JOIN users v ON v.id = r.resolved_by
+      WHERE ($1 = 'ALL' OR r.status = $1)
+      ORDER BY r.created_at DESC
+      LIMIT 200`, [status]);
+  res.json({ requests: rows, open: rows.filter((r) => r.status === 'OPEN').length });
+}));
+
+/** The ID itself, one request at a time, operator only and never cached. */
+app.get('/api/platform/reset-requests/:id/id', wrap(async (req, res) => {
+  const id = assertUuid(req.params.id, 'request_id');
+  const { rows } = await q(
+    'SELECT id_image, id_mime FROM password_reset_requests WHERE id = $1', [id]);
+  if (!rows[0]?.id_image) throw new HttpError(404, 'no ID on that request');
+  res.setHeader('content-type', rows[0].id_mime ?? 'image/jpeg');
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('content-disposition', 'inline');
+  res.send(rows[0].id_image);
+}));
+
+/**
+ * Approve: a new temporary password, shown once, and the account is made to
+ * change it before it can do anything. Every session it had is dropped,
+ * because a reset is usually asked for when somebody else may be in there.
+ *
+ * The ID image is deleted here. The operator keeps the record — who asked,
+ * when, what kind of document they showed, who approved it — and not the
+ * document, which is the part that would be a liability sitting in a
+ * database for years.
+ */
+app.post('/api/platform/reset-requests/:id/approve', wrap(async (req, res) => {
+  const id = assertUuid(req.params.id, 'request_id');
+  const { rows } = await q(
+    'SELECT * FROM password_reset_requests WHERE id = $1', [id]);
+  const request = rows[0];
+  if (!request) throw new HttpError(404, 'no such request');
+  if (request.status !== 'OPEN') throw new HttpError(409, 'that request is already resolved');
+  if (!request.user_id) {
+    throw new HttpError(409,
+      'there is no account for that address, so there is nothing to reset');
+  }
+
+  const password = crypto.randomBytes(12).toString('base64url');
+  const hash = await hashPassword(password);
+
+  await tx(async (client) => {
+    await client.query(
+      `UPDATE users SET password_hash = $2, must_change_password = true
+        WHERE id = $1`, [request.user_id, hash]);
+    // Everything signed in as them goes: the reset exists because the
+    // account may be in somebody else's hands.
+    await client.query('DELETE FROM sessions WHERE user_id = $1', [request.user_id]);
+    await client.query(
+      `UPDATE password_reset_requests
+          SET status = 'APPROVED', resolved_at = now(), resolved_by = $2,
+              resolved_note = $3,
+              -- The ID has done its job. Keeping it would mean holding
+              -- identity documents indefinitely for no further purpose.
+              id_image = NULL, id_mime = NULL
+        WHERE id = $1`,
+      [id, req.user.id, String(req.body?.note ?? '').trim().slice(0, 500) || null]);
+  });
+
+  res.json({
+    ok: true,
+    email: request.email,
+    password,
+    note: 'Shown once. Hand it over yourself — nothing is emailed. They will '
+      + 'be made to set their own before they can use the dashboard.',
+  });
+}));
+
+/** Turn one down. The ID goes the same way: it was only ever for this. */
+app.post('/api/platform/reset-requests/:id/reject', wrap(async (req, res) => {
+  const id = assertUuid(req.params.id, 'request_id');
+  const { rowCount } = await q(
+    `UPDATE password_reset_requests
+        SET status = 'REJECTED', resolved_at = now(), resolved_by = $2,
+            resolved_note = $3, id_image = NULL, id_mime = NULL
+      WHERE id = $1 AND status = 'OPEN'`,
+    [id, req.user.id, String(req.body?.note ?? '').trim().slice(0, 500) || null]);
+  if (!rowCount) throw new HttpError(409, 'that request is already resolved');
+  res.json({ ok: true });
 }));
 
 /** Suspend or restore a floor. Suspended businesses disappear from their own
@@ -4308,6 +4586,12 @@ registerSetup(app, moduleContext);
 // -------------------------------------------------------------- errors
 
 app.use((err, _req, res, _next) => {
+  // A body over the parser's limit is the client's fault, not ours, and
+  // saying 500 sends somebody looking for a broken server.
+  if (err?.type === 'entity.too.large') {
+    res.status(413).json({ ok: false, error: 'that is too large to send' });
+    return;
+  }
   const status = err instanceof HttpError ? err.status : 500;
   if (status >= 500) console.error('[api]', err);
   // With no long-lived process there is no boot check, so an unreachable

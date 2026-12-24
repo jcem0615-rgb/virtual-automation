@@ -226,6 +226,11 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
   // The operator stands on no floor, so this header is the only place they
   // can reach their own account from.
   const [changingPassword, setChangingPassword] = useState(false);
+  // People who cannot sign in and have sent an ID. Only this account sees
+  // them, and resolving one deletes the document.
+  const [resets, setResets] = useState([]);
+  const [resetDone, setResetDone] = useState(null);
+  const [resetNote, setResetNote] = useState({});
   const [data, setData] = useState(null);
   const [users, setUsers] = useState([]);
   const [error, setError] = useState(null);
@@ -239,9 +244,12 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
 
   const load = useCallback(async () => {
     try {
-      const [overview, accounts] = await Promise.all([api.platform.overview(), api.platform.users()]);
+      const [overview, accounts, requests] = await Promise.all([
+        api.platform.overview(), api.platform.users(), api.platform.resetRequests('OPEN'),
+      ]);
       setData(overview);
       setUsers(accounts);
+      setResets(requests.requests ?? []);
       setError(null);
     } catch (err) {
       if (err instanceof Unauthorized) return onSignOut();
@@ -576,6 +584,104 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
               cannot open a floor or put anybody on one.
             </p>
           </div>
+
+          {/* Locked-out people. Above the invite form because it is the one
+              thing here that somebody is waiting on. */}
+          {resets.length > 0 && (
+            <div className="space-y-3 rounded-xl border border-[#c9a227]/40 bg-[#1a1409] p-4">
+              <h2 className="font-mono text-[11px] uppercase tracking-[0.14em] text-[#e7c35a]">
+                {resets.length} locked out — waiting on you
+              </h2>
+              <p className="text-xs text-stone-400">
+                There is no reset email in this app. Look at the ID, decide
+                whether they really run that business, and hand the password
+                over yourself. The picture is deleted the moment you choose.
+              </p>
+              {resets.map((r) => (
+                <div key={r.id} className="rounded-lg border border-[#3a332c] bg-[#0d0b0a] p-3">
+                  <p className="text-sm text-stone-100">{r.email}</p>
+                  <p className="text-xs text-stone-500">
+                    {r.account_exists
+                      ? (r.floors || 'an account on no floor')
+                      : 'no account with that address'}
+                    {' · '}{new Date(r.created_at).toLocaleString('en-PH')}
+                  </p>
+                  {r.note && (
+                    <p className="mt-1 text-xs text-stone-300">“{r.note}”</p>
+                  )}
+                  {r.has_id ? (
+                    <a
+                      href={`/api/platform/reset-requests/${r.id}/id`}
+                      target="_blank" rel="noreferrer"
+                      className="mt-2 inline-block text-xs text-[#e7c35a] underline"
+                    >
+                      Look at the {r.id_kind || 'ID'} →
+                    </a>
+                  ) : (
+                    <p className="mt-2 text-xs text-stone-600">No ID was attached.</p>
+                  )}
+                  <input
+                    value={resetNote[r.id] ?? ''}
+                    onChange={(e) => setResetNote({ ...resetNote, [r.id]: e.target.value })}
+                    placeholder="What you checked — kept on the record"
+                    className="mt-2 w-full rounded-lg border border-[#3a332c] bg-[#131010] px-2 py-1.5 text-xs text-stone-200"
+                  />
+                  <div className="mt-2 flex gap-2">
+                    <button
+                      type="button"
+                      disabled={busy || !r.account_exists}
+                      title={r.account_exists ? '' : 'There is no account to reset'}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          const out = await api.platform.approveReset(r.id, resetNote[r.id]);
+                          setResetDone(out);
+                          await load();
+                        } catch (err) { setError(err.message); } finally { setBusy(false); }
+                      }}
+                      className="rounded-lg border border-[#c9a227]/60 px-3 py-1.5 text-xs text-[#e7c35a] hover:bg-[#241b08] disabled:opacity-40"
+                    >
+                      Reset their password
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={async () => {
+                        setBusy(true);
+                        try {
+                          await api.platform.rejectReset(r.id, resetNote[r.id]);
+                          await load();
+                        } catch (err) { setError(err.message); } finally { setBusy(false); }
+                      }}
+                      className="rounded-lg border border-[#3a332c] px-3 py-1.5 text-xs text-stone-400 hover:bg-[#1b1613] disabled:opacity-40"
+                    >
+                      Turn it down
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Outside the queue's own condition on purpose: approving the
+              last request empties the queue, and a password that vanished
+              with it would be a password nobody ever read. */}
+          {resetDone && (
+            <div className="rounded-xl border border-[#c9a227]/40 bg-[#241b08] p-4 text-sm">
+              <p className="text-stone-200">{resetDone.email} can get back in.</p>
+              <p className="mt-1 text-stone-400">
+                Temporary password:{' '}
+                <code className="font-mono text-base text-[#e7c35a]">{resetDone.password}</code>
+              </p>
+              <p className="mt-1 text-xs text-stone-500">{resetDone.note}</p>
+              <button
+                type="button" onClick={() => setResetDone(null)}
+                className="mt-2 text-xs text-stone-400 underline"
+              >
+                I have passed it on — done
+              </button>
+            </div>
+          )}
 
           <form onSubmit={createAccount} className="space-y-3 rounded-xl border border-[#2a2622] bg-[#131010] p-4">
             <h2 className="font-mono text-[11px] uppercase tracking-[0.14em] text-stone-500">

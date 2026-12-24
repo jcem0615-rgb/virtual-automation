@@ -28,6 +28,7 @@ poison the next.
 | `memory.mjs` | What a desk remembers: the cap, the upsert, and learning being gated like working. |
 | `customers.mjs` | One person across their threads, their history, and whose they are. |
 | `password.mjs` | Changing your own password: the current one is required, the other sessions go, the one that asked stays. |
+| `handover.mjs` | Opening a floor with its owner, the temporary password the API enforces, and the forgot-password queue with its ID. |
 | `markets.mjs` | The three signers, held to base strings written out by hand. |
 | `send.mjs` | The in-process senders, end to end, against mock platforms that verify real signatures. |
 | `desk.mjs` | A desk drafting with no n8n, and releasing itself on every exit. |

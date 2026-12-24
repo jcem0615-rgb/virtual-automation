@@ -2,12 +2,14 @@
 // `npm run create-user` in backend/, so there is no sign-up link here.
 import { useState } from 'react';
 import { api } from './api.js';
+import ForgotDialog from './components/ForgotDialog.jsx';
 
 export default function Login({ onSignedIn }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
+  const [forgot, setForgot] = useState(false);
 
   const submit = async (e) => {
     e.preventDefault();
@@ -79,9 +81,22 @@ export default function Login({ onSignedIn }) {
           </button>
         </form>
 
-        <p className="mt-4 text-center text-xs text-slate-600">
-          Ask whoever runs this office for an account.
-        </p>
+        <div className="mt-4 text-center">
+          <button
+            type="button"
+            onClick={() => setForgot(true)}
+            className="text-xs text-amber-500/80 underline hover:text-amber-400"
+          >
+            Forgotten your password?
+          </button>
+          <p className="mt-2 text-xs text-slate-600">
+            Ask whoever runs this office for an account.
+          </p>
+        </div>
+
+        {forgot && (
+          <ForgotDialog initialEmail={email} onClose={() => setForgot(false)} />
+        )}
       </div>
     </div>
   );

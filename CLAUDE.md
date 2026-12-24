@@ -35,7 +35,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
-| `tests/` | 459 checks against a real Postgres. `./up.sh` runs the lot. |
+| `tests/` | 520 checks against a real Postgres. `./up.sh` runs the lot. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -52,6 +52,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/DesksPanel.jsx` | Which desks the floor has, and which it could have back. |
 | `frontend/src/components/NotesPanel.jsx` | The book: notes, minutes, handovers, the daily record. |
 | `frontend/src/components/MemoryPanel.jsx` | The server: what the desks have learnt, and the cap. |
+| `frontend/src/components/ForgotDialog.jsx` | "I cannot get in": an ID, to one person, deleted when they decide. |
 | `frontend/src/components/PasswordDialog.jsx` | Changing your own password. The only way to, on a host with no shell. |
 | `frontend/src/components/SubscriptionCard.jsx` | What this floor pays. Owner-only; read-only. |
 | `frontend/public/` | PWA manifest, service worker and icons. |
@@ -102,7 +103,7 @@ Schema changes do not re-apply to an existing volume. Either run the SQL by hand
 (`docker compose exec -T postgres psql -U office -d virtual_office < database/schema.sql`)
 or reset with `docker compose down -v`.
 
-**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 459 checks: it stands up
+**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 520 checks: it stands up
 its own Postgres on 5433, applies the schema and seed, starts the backend against mock
 platforms and runs each suite. `./up.sh gate.mjs` runs one. `tests/README.md` says what
 each covers and, as importantly, what they do not prove.
@@ -172,13 +173,18 @@ things stood in for are the outside world.
   refuse it even if some future route tried.
 - **The operator opens every floor, and is the only one who puts a person on one.**
   Two routes, both behind `requirePlatformOwner`, and nothing else in the app does
-  either job. `POST /api/platform/businesses` opens a floor — with its trade, its
-  desks, and *nobody on it*, because the operator holds no membership anywhere and so
-  has nobody to hand it to yet. `POST /api/platform/users` is the second step and the
-  only route in the app that creates an account or writes `user_businesses`; it
-  generates the password, returns it once, and 404s on a business that does not exist
-  rather than creating an account and stranding it on a foreign key. There is no
-  sign-up page and no tenant-side invite.
+  either job. `POST /api/platform/businesses` opens a floor **and the person who runs
+  it, in one transaction** — the trade, the desks, and the owner's account with a
+  generated password returned once. It used to open with nobody on it, which was
+  tidy and wrong: a floor nobody can sign in to is no use, the operator holds no
+  membership so cannot use it either, and handing it over was a second step that was
+  easy to forget. Both halves commit together or neither does, because a floor with
+  no way in and an account granted on a floor that rolled back are each worse than
+  the whole thing failing. `POST /api/platform/users` is still there and still the
+  way to add anybody *else* to an existing floor — a second owner, a reviewer — and
+  both routes are behind `requirePlatformOwner`, so the rule is unchanged in the part
+  that matters: nobody but the operator creates an account or writes
+  `user_businesses`. There is no sign-up page and no tenant-side invite.
   **Taking access away is the same three routes in reverse**, and all three go through
   `endAccess()`. `PUT …/users/:id/access/:businessId` changes a role (the same upsert,
   so owner → reviewer is this and not a second account),
@@ -497,6 +503,43 @@ things stood in for are the outside world.
   oversight: `business_id` is NOT NULL there and the platform operator holds no
   business, so the one account most worth logging is the one that cannot be.
   Its own table, or a nullable column, is the fix when somebody wants it.
+- **A password somebody else chose is temporary, and the API says so.**
+  `users.must_change_password` is set when the operator hands a floor over and
+  again when they approve a reset — both cases where a person other than the
+  account holder has known the password. While it is set, an `app.use('/api')`
+  middleware refuses every route except `/api/auth/*`, so the account can sign
+  in, read who it is, sign out and set a new password, and nothing else. It is
+  a middleware rather than a check in the dashboard because a flag the screen
+  respects is not a gate; `/api/auth/*` is outside it because locking somebody
+  out of the one route that would free them is a loop. `POST /api/auth/password`
+  clears it in the same statement that sets the hash — forget that and the
+  account completes the change and is still refused everywhere, which is a
+  locked-out account rather than a secured one.
+- **Forgetting a password is answered by a person, because there is no email.**
+  `POST /api/auth/forgot` is unauthenticated by necessity, and three things
+  follow. It **answers identically** for an address with an account and one
+  without — same status, same words, and a request is filed either way — because
+  a form that says "no such account" is a way to find out who has one. It is
+  **throttled on the same table as sign-in**, or anyone could fill the
+  operator's queue. And it takes **a photograph of an identity document**,
+  because the operator has to decide whether the person asking really runs that
+  business and an email address is not evidence of anything.
+- **The ID goes in the database, is shown to one account, and is deleted when
+  the decision is made.** Not `uploads/`: an upload there is readable by anyone
+  who knows its name, deliberately, because marketplaces fetch product photos
+  over plain HTTP with no session — right for a picture of a breaker, wrong for
+  a passport. `password_reset_requests.id_image` is a column no unauthenticated
+  route reads; the queue endpoint returns `has_id` and never the bytes, so a
+  list of requests is not a list of passports; and `approve` and `reject` both
+  NULL it. The operator keeps the record — who asked, when, what they showed,
+  who decided and why — and not the document. A deployment that accumulates
+  government identity documents has taken on a duty nobody asked it to, so do
+  not add a route that keeps them.
+- **Approving a reset clears the house.** A new temporary password, every
+  session for that account deleted, and `must_change_password` set — because a
+  reset is usually asked for precisely when somebody else may be in there. A
+  request for an address with no account cannot be approved at all; it is still
+  recorded, because the operator wants to know somebody is trying.
 - **The brute-force throttle is in Postgres, not in memory.** Ten failures against one
   `(email, ip)` pair inside fifteen minutes and that pair is locked out. It is a table
   because a `Map` lost every counter on restart — a fresh ten attempts several times a

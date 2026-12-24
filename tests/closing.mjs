@@ -12,14 +12,15 @@ import { check, section, done, signIn, sql, num, bizId, deskId,
 const scrub = () => sql(`
   DELETE FROM user_businesses WHERE business_id IN
     (SELECT id FROM businesses WHERE code = 'BIZ_SHUT');
-  DELETE FROM users WHERE email = 'shutowner@test.ph';
+  DELETE FROM users WHERE email IN ('shutowner@test.ph','shutfloor@test.ph');
   DELETE FROM businesses WHERE code = 'BIZ_SHUT';`);
 scrub();
 resetData();
 
 const operator = await signIn('boss@virtualoffice.ph');
 const made = await operator.post('/api/platform/businesses',
-  { code: 'BIZ_SHUT', name: 'Closing Shop', line: 'general' });
+  { code: 'BIZ_SHUT', name: 'Closing Shop', line: 'general',
+    owner_email: 'shutfloor@test.ph', owner_name: 'Shut Floor Owner' });
 const floor = bizId('BIZ_SHUT');
 const invited = await operator.post('/api/platform/users', {
   email: 'shutowner@test.ph', display_name: 'Shut Owner',

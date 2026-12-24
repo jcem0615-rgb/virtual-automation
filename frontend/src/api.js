@@ -161,6 +161,12 @@ export const api = {
   showProduct: (id) => request(`/api/products/${id}/show`, { method: 'POST' }),
   deleteProduct: (id) => request(`/api/products/${id}`, { method: 'DELETE' }),
 
+  // "I have forgotten it." Unauthenticated, and it answers the same
+  // whatever you type — the operator is the one who finds out.
+  forgotPassword: (body) => request('/api/auth/forgot', {
+    method: 'POST', body: JSON.stringify(body),
+  }),
+
   // Your own password. The current one is required, and a change signs you
   // out everywhere else — see the route for why both.
   changePassword: (current, next) => request('/api/auth/password', {
@@ -308,6 +314,14 @@ export const api = {
   endLive: (id) => request(`/api/live/${id}/end`, { method: 'POST' }),
 
   platform: {
+    resetRequests: (status = 'OPEN') =>
+      request(`/api/platform/reset-requests?status=${status}`),
+    approveReset: (id, note) => request(`/api/platform/reset-requests/${id}/approve`, {
+      method: 'POST', body: JSON.stringify({ note }),
+    }),
+    rejectReset: (id, note) => request(`/api/platform/reset-requests/${id}/reject`, {
+      method: 'POST', body: JSON.stringify({ note }),
+    }),
     overview: () => request('/api/platform/overview'),
     addBusiness: (body) =>
       request('/api/platform/businesses', { method: 'POST', body: JSON.stringify(body) }),

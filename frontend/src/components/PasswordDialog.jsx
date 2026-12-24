@@ -12,7 +12,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from './../api.js';
 
-export default function PasswordDialog({ email, onClose, onChanged }) {
+export default function PasswordDialog({ email, onClose, onChanged, forced = false }) {
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [again, setAgain] = useState('');
@@ -23,10 +23,13 @@ export default function PasswordDialog({ email, onClose, onChanged }) {
 
   useEffect(() => { first.current?.focus(); }, []);
   useEffect(() => {
+    // Escape closes an ordinary change. It must not close a forced one:
+    // there is nothing behind it to go back to.
+    if (forced) return undefined;
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [onClose, forced]);
 
   // The server is the enforcement — this only saves a round trip and says
   // the same thing in the same words, so the two cannot drift into
@@ -58,21 +61,33 @@ export default function PasswordDialog({ email, onClose, onChanged }) {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4"
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onMouseDown={(e) => {
+        if (!forced && e.target === e.currentTarget) onClose();
+      }}
     >
       <div className="w-full max-w-sm rounded-xl border border-slate-800 bg-slate-900 p-5">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold text-slate-100">Change your password</h2>
+            <h2 className="text-base font-semibold text-slate-100">
+          {forced ? 'Choose your password' : 'Change your password'}
+        </h2>
             <p className="mt-0.5 truncate text-xs text-slate-500">{email}</p>
+          {forced && (
+            <p className="mt-2 text-xs text-amber-300/90">
+              You were given a temporary password. Whoever handed it over
+              knows it, so the dashboard stays closed until you set your own.
+            </p>
+          )}
           </div>
-          <button
-            onClick={onClose}
-            aria-label="Close"
-            className="shrink-0 text-slate-500 hover:text-slate-300"
-          >
-            ✕
-          </button>
+          {!forced && (
+            <button
+              onClick={onClose}
+              aria-label="Close"
+              className="shrink-0 text-slate-500 hover:text-slate-300"
+            >
+              ✕
+            </button>
+          )}
         </div>
 
         {done ? (
@@ -85,7 +100,7 @@ export default function PasswordDialog({ email, onClose, onChanged }) {
               onClick={onClose}
               className="w-full rounded-lg bg-sky-700 px-3 py-2 text-sm font-medium text-white hover:bg-sky-600"
             >
-              Close
+              {forced ? 'Go to the dashboard' : 'Close'}
             </button>
           </div>
         ) : (
@@ -106,8 +121,10 @@ export default function PasswordDialog({ email, onClose, onChanged }) {
               {/* Said plainly, because it is the reason this is safe to have
                   at all: a session on its own cannot take the account. */}
               <p className="mt-1 text-[11px] text-slate-600">
-                Asked for so that somebody who got hold of your signed-in
-                browser still cannot lock you out.
+                {forced
+                  ? 'The temporary one you were given.'
+                  : 'Asked for so that somebody who got hold of your '
+                    + 'signed-in browser still cannot lock you out.'}
               </p>
             </div>
 
@@ -172,13 +189,15 @@ export default function PasswordDialog({ email, onClose, onChanged }) {
               >
                 {busy ? 'Changing…' : 'Change it'}
               </button>
-              <button
-                type="button"
-                onClick={onClose}
-                className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
-              >
-                Cancel
-              </button>
+              {!forced && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="rounded-lg border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                >
+                  Cancel
+                </button>
+              )}
             </div>
           </form>
         )}
