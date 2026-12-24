@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api, Unauthorized } from './api.js';
 import NewOfficeDialog from './components/NewOfficeDialog.jsx';
+import PasswordDialog from './components/PasswordDialog.jsx';
 
 const TYPE_LABEL = {
   electrical: 'Electrical',
@@ -222,6 +223,9 @@ function BillingRow({ business, onSaved }) {
 }
 
 export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
+  // The operator stands on no floor, so this header is the only place they
+  // can reach their own account from.
+  const [changingPassword, setChangingPassword] = useState(false);
   const [data, setData] = useState(null);
   const [users, setUsers] = useState([]);
   const [error, setError] = useState(null);
@@ -391,6 +395,12 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
           )}
           <span className="hidden text-xs text-stone-500 sm:inline">{user.email}</span>
           <button
+            onClick={() => setChangingPassword(true)}
+            className="rounded-lg border border-[#3a332c] px-3 py-1.5 text-xs text-stone-300 hover:bg-[#1b1613]"
+          >
+            Password
+          </button>
+          <button
             onClick={onSignOut}
             className="rounded-lg border border-[#3a332c] px-3 py-1.5 text-xs text-stone-300 hover:bg-[#1b1613]"
           >
@@ -398,6 +408,13 @@ export default function ControlRoom({ user, onSignOut, onEnterFloor, floors }) {
           </button>
         </div>
       </header>
+
+      {changingPassword && (
+        <PasswordDialog
+          email={user.email}
+          onClose={() => setChangingPassword(false)}
+        />
+      )}
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 py-6">
         {error && (

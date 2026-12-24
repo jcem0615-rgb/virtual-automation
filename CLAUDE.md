@@ -35,7 +35,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
-| `tests/` | 426 checks against a real Postgres. `./up.sh` runs the lot. |
+| `tests/` | 453 checks against a real Postgres. `./up.sh` runs the lot. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -52,6 +52,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/DesksPanel.jsx` | Which desks the floor has, and which it could have back. |
 | `frontend/src/components/NotesPanel.jsx` | The book: notes, minutes, handovers, the daily record. |
 | `frontend/src/components/MemoryPanel.jsx` | The server: what the desks have learnt, and the cap. |
+| `frontend/src/components/PasswordDialog.jsx` | Changing your own password. The only way to, on a host with no shell. |
 | `frontend/src/components/SubscriptionCard.jsx` | What this floor pays. Owner-only; read-only. |
 | `frontend/public/` | PWA manifest, service worker and icons. |
 | `frontend/src/App.jsx` | Header filter, pending list, state, socket wiring. |
@@ -101,7 +102,7 @@ Schema changes do not re-apply to an existing volume. Either run the SQL by hand
 (`docker compose exec -T postgres psql -U office -d virtual_office < database/schema.sql`)
 or reset with `docker compose down -v`.
 
-**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 426 checks: it stands up
+**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 453 checks: it stands up
 its own Postgres on 5433, applies the schema and seed, starts the backend against mock
 platforms and runs each suite. `./up.sh gate.mjs` runs one. `tests/README.md` says what
 each covers and, as importantly, what they do not prove.
@@ -479,6 +480,23 @@ things stood in for are the outside world.
   not allowed to work it is not allowed to learn. Teaching from the dashboard needs a
   session on that floor; **forgetting is an owner's call**, like throwing a note away,
   because it changes what every future draft from that desk is built on.
+- **You can change your own password, and that needs no shell.**
+  `POST /api/auth/password` exists because `reset-password.js` needs one and a
+  serverless host has none, so a forgotten or shared password used to mean
+  somebody with database access. Three things make it safe to expose. The
+  **current password is required**, which is what stops a stolen cookie
+  becoming a permanent takeover — a session alone must not lock the real owner
+  out. **Every other session is dropped** through `destroyOtherSessions()`,
+  because changing a password usually means somebody else may have had it,
+  while the cookie that asked survives, since signing people out of the tab
+  they are typing in reads as a failure. And the rules are **`hashPassword()`'s
+  alone** — the ten-character minimum is not restated here or in the dialog's
+  validation, so a change from the screen is held to exactly what
+  `create-user.js` holds a new account to.
+  It writes **no `action_logs` row**, and that is a gap rather than an
+  oversight: `business_id` is NOT NULL there and the platform operator holds no
+  business, so the one account most worth logging is the one that cannot be.
+  Its own table, or a nullable column, is the fix when somebody wants it.
 - **The brute-force throttle is in Postgres, not in memory.** Ten failures against one
   `(email, ip)` pair inside fifteen minutes and that pair is locked out. It is a table
   because a `Map` lost every counter on restart — a fresh ten attempts several times a
@@ -1092,8 +1110,9 @@ deployment change; it is faster than finding out from a customer.
 - The service worker caches the shell only. The dashboard needs the network, so opening
   the installed app offline gets the chrome and a failed session check, not a usable
   queue. Offline review would need the approvals cached, which is a product decision.
-- No password reset for the user: `scripts/reset-password.js` is the only route, and there
-  is no email sending anywhere in the stack.
+- There is still no password *reset* — only a change, which needs the current one. Somebody
+  who has genuinely forgotten theirs needs `scripts/reset-password.js` and a shell, or
+  somebody with database access. A real reset means email, and there is none in the stack.
 - `NewOfficeDialog` still wears the dashboard's slate-and-sky palette inside the Control
   Room's brown-and-gold one. It reads fine and works, but it is a visible seam where the
   dialog moved; restyling it is a pass over one file and nothing else depends on it.

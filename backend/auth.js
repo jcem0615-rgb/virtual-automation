@@ -104,6 +104,20 @@ export async function destroyUserSessions(userId) {
 }
 
 /**
+ * Turn out everything signed in as this account except the cookie that
+ * asked. Changing a password usually means somebody else may have had it,
+ * so the other sessions have to go — but signing people out of the tab they
+ * are typing in reads as a failure rather than as a precaution.
+ *
+ * The token is hashed here rather than by the caller: `sha256` is this
+ * file's, and a second copy of it elsewhere is how the two drift apart.
+ */
+export async function destroyOtherSessions(userId, token) {
+  await q('DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2',
+    [userId, sha256(token ?? '')]);
+}
+
+/**
  * Resolve a cookie value to a user plus the businesses they may see.
  * Returns null for anything expired, revoked or belonging to a disabled
  * account — the caller decides whether that is a 401 or just "anonymous".

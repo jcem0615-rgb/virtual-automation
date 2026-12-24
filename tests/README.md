@@ -1,6 +1,6 @@
 # The suites
 
-426 checks against a real Postgres. There are no mocks of our own code: the
+453 checks against a real Postgres. There are no mocks of our own code: the
 backend under test is the one that ships, talking to a real database, and the
 only things stood in for are the outside world — the marketplaces, Meta, the
 email provider and the model.
@@ -27,6 +27,7 @@ poison the next.
 | `workflow.mjs` | The inbox, and every hold in `screenReply()` one at a time. |
 | `memory.mjs` | What a desk remembers: the cap, the upsert, and learning being gated like working. |
 | `customers.mjs` | One person across their threads, their history, and whose they are. |
+| `password.mjs` | Changing your own password: the current one is required, the other sessions go, the one that asked stays. |
 | `markets.mjs` | The three signers, held to base strings written out by hand. |
 | `send.mjs` | The in-process senders, end to end, against mock platforms that verify real signatures. |
 | `desk.mjs` | A desk drafting with no n8n, and releasing itself on every exit. |

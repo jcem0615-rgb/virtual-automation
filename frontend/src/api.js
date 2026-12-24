@@ -161,6 +161,13 @@ export const api = {
   showProduct: (id) => request(`/api/products/${id}/show`, { method: 'POST' }),
   deleteProduct: (id) => request(`/api/products/${id}`, { method: 'DELETE' }),
 
+  // Your own password. The current one is required, and a change signs you
+  // out everywhere else — see the route for why both.
+  changePassword: (current, next) => request('/api/auth/password', {
+    method: 'POST',
+    body: JSON.stringify({ current_password: current, new_password: next }),
+  }),
+
   // The people on the other end. A customer is one person across every
   // thread they have, so their history reads as one story rather than as
   // however many conversations the platforms happened to open.

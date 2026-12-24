@@ -14,6 +14,7 @@ import { api, Unauthorized } from './api.js';
 import VirtualOfficeCanvas from './components/VirtualOfficeCanvas.jsx';
 import ApprovalModal from './components/ApprovalModal.jsx';
 import BusinessProfile from './components/BusinessProfile.jsx';
+import PasswordDialog from './components/PasswordDialog.jsx';
 import Login from './Login.jsx';
 import ControlRoom from './ControlRoom.jsx';
 import PostsPanel from './components/PostsPanel.jsx';
@@ -76,6 +77,8 @@ export default function App() {
   // What just happened that the screen can no longer show: closing an office
   // takes the floor out of scope, so the only trace left is what we say.
   const [note, setNote] = useState(null);
+  // The change-password dialog, reachable from the header on every screen.
+  const [changingPassword, setChangingPassword] = useState(false);
   // On a phone the dashboard is a set of tabs rather than one long scroll:
   // the queue is what the app is for, so that is where it opens.
   const [tab, setTab] = useState('queue');
@@ -373,6 +376,13 @@ export default function App() {
           )}
           <span className="hidden text-xs text-slate-500 lg:inline">{user.email}</span>
           <button
+            onClick={() => setChangingPassword(true)}
+            className="shrink-0 rounded-lg border border-slate-700 px-2 py-1.5 text-xs text-slate-300 hover:bg-slate-800 sm:px-3"
+          >
+            <span className="sm:hidden">PW</span>
+            <span className="hidden sm:inline">Password</span>
+          </button>
+          <button
             onClick={signOut}
             className="shrink-0 rounded-lg border border-slate-700 px-2 py-1.5 text-xs text-slate-300 hover:bg-slate-800 sm:px-3"
           >
@@ -659,6 +669,13 @@ export default function App() {
           })}
         </div>
       </nav>
+
+      {changingPassword && (
+        <PasswordDialog
+          email={user.email}
+          onClose={() => setChangingPassword(false)}
+        />
+      )}
 
       {selectedAgent && (
         <ApprovalModal

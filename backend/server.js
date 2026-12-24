@@ -41,6 +41,7 @@ import {
   clearSessionCookie, secretsMatch, purgeExpiredSessions,
   roleFor, requireOwner, requirePlatformOwner, createUser, grantBusiness,
   revokeBusiness, setUserActive, dropSessions,
+  hashPassword, verifyPassword, destroyOtherSessions,
 } from './auth.js';
 
 const PORT = Number(process.env.PORT ?? 4000);
@@ -417,6 +418,68 @@ app.post('/api/auth/logout', wrap(async (req, res) => {
   await destroySession(readCookie(req.headers.cookie, COOKIE_NAME));
   clearSessionCookie(res);
   res.json({ ok: true });
+}));
+
+/**
+ * Change your own password.
+ *
+ * This app had no way to do it: `scripts/reset-password.js` needs a shell,
+ * and a serverless deployment has none — so on Vercel a forgotten or shared
+ * password meant somebody with database access, every time. That is the gap
+ * this closes, and it closes it for every account rather than only the
+ * operator's.
+ *
+ * Three things hold it up.
+ *
+ * **The current password is required**, which is what stops a stolen cookie
+ * from being turned into a permanent takeover: a session alone is not enough
+ * to lock the real owner out.
+ *
+ * **Every other session is dropped**, because the point of changing a
+ * password is usually that somebody else may have had it. The cookie making
+ * the request survives — signing yourself out of the tab you are typing in
+ * reads as a failure.
+ *
+ * **The rules are `hashPassword()`'s**, not a second copy here, so the
+ * ten-character minimum is enforced in one place and a change made from this
+ * screen is held to exactly what `create-user.js` holds a new account to.
+ *
+ * It writes no `action_logs` row, and that is a real gap rather than an
+ * oversight: `business_id` is NOT NULL there and the platform operator holds
+ * no business, so the one account most worth logging is the one that cannot
+ * be. Giving this its own table, or making that column nullable, is the fix
+ * when somebody wants it.
+ */
+app.post('/api/auth/password', wrap(async (req, res) => {
+  const token = readCookie(req.headers.cookie, COOKIE_NAME);
+  const user = await resolveSession(token);
+  if (!user) throw new HttpError(401, 'sign in to continue');
+
+  const current = String(req.body?.current_password ?? '');
+  const next = String(req.body?.new_password ?? '');
+  if (!current) throw new HttpError(400, 'your current password is required');
+
+  // Read the hash straight from the row rather than from the session, which
+  // does not carry it.
+  const { rows } = await q('SELECT password_hash FROM users WHERE id = $1', [user.id]);
+  if (!rows[0]) throw new HttpError(401, 'sign in to continue');
+  if (!(await verifyPassword(current, rows[0].password_hash))) {
+    throw new HttpError(403, 'that is not your current password');
+  }
+  if (current === next) {
+    throw new HttpError(400, 'that is the password you already have');
+  }
+
+  // hashPassword() is the one place the rules live; a short password is
+  // refused here with its own words.
+  const hash = await hashPassword(next);
+  await q('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, user.id]);
+
+  // Everything else signed in as this account is turned out, but not the
+  // cookie that asked.
+  await destroyOtherSessions(user.id, token);
+
+  res.json({ ok: true, changed: true });
 }));
 
 app.get('/api/auth/me', wrap(async (req, res) => {
