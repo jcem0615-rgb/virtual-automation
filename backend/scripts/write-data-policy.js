@@ -61,11 +61,23 @@ content, and that is a promise made on screen.
 ## 2. Housekeeping — swept on a schedule
 
 These are rows the app created for its own purposes. The sweep is
-\`sweepRetention()\` in \`backend/retention.js\`; it runs hourly wherever a
-process stays alive, and on a serverless host it is
-\`POST /api/internal/retention/sweep\` for a cron to call, because nothing
-there holds a timer. The operator can see the policy and what is currently
-held at \`GET /api/platform/retention\`.
+\`sweepRetention()\` in \`backend/retention.js\` and there is one of it; what
+differs is who calls it.
+
+* **A host with a live process** runs it hourly on a timer.
+* **A serverless host** has no process to hold a timer, so \`vercel.json\`
+  declares a daily schedule against \`POST /api/cron/retention\`. That route
+  takes \`Authorization: Bearer $CRON_SECRET\` and **refuses with 503 when
+  \`CRON_SECRET\` is unset** rather than running unauthenticated — a scheduled
+  path is a public URL, so an unset secret has to mean shut. The consequence
+  is worth stating plainly: on a serverless deployment with no
+  \`CRON_SECRET\`, none of the periods below are enforced at all.
+  \`preflight.js\` warns about exactly this.
+* **By hand, or from n8n**, \`POST /api/internal/retention/sweep\` with the
+  internal token. Neither secret opens the other's door.
+
+The operator can see the policy and what is currently held at
+\`GET /api/platform/retention\`.
 
 | What is held | Why | How long |
 | --- | --- | --- |

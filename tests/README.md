@@ -77,7 +77,7 @@ behind the real nginx config, signing in and watching the console for
 violations while the Phaser floor drew. This suite would pass just as happily
 with `unsafe-inline` in the policy, so if you loosen it, check it in a browser.
 
-## retention.mjs (43)
+## retention.mjs (53)
 
 What is kept and what the sweep may take. The first section is the one that
 matters: it ages every business table by five years, runs the sweep, and counts
@@ -87,9 +87,16 @@ housekeeping rows going when they should and not before, an identity document
 expiring off an undecided request, a decided request keeping the record and not
 the document, and who may read the policy or run the sweep.
 
-**What it does not prove:** that anything calls the sweep on the serverless
-deployment. There is no cron there — that is listed in the known gaps, and the
-route exists for something outside to call.
+The last two sections are the scheduled door: unset `CRON_SECRET` means 503
+rather than an open URL, the internal token and the cron secret do not open
+each other's doors, and a wrong secret of the *same length* is refused — which
+is what a length-only comparison would let through. Those run a second backend
+with `CRON_SECRET` set, because the harness's own deliberately has none.
+
+**What it does not prove:** that Vercel actually fires the schedule. That is
+a production-only behaviour — schedules do not run on preview deployments —
+so check it in the Vercel dashboard after the first deploy, and remember the
+route answers 503 until `CRON_SECRET` is set in the project's environment.
 
 ## pwa.mjs (32)
 

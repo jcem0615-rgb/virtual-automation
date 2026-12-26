@@ -9,6 +9,8 @@
 import {
   check, section, done, sql, num, bizId, internal, signIn, anon, API, TOKEN,
 } from './lib.mjs';
+
+const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 import {
   POLICY, describePolicy, KEEP_OPEN_IDS, KEEP_RESOLVED_RESETS, KEEP_LOGS,
 } from '../backend/retention.js';
@@ -217,6 +219,70 @@ section('Who may read the policy, and who may run the sweep');
   check('an owner cannot read it', (await owner('/api/platform/retention')).status === 403);
   const reviewer = await signIn('review@elecfix.ph');
   check('nor a reviewer', (await reviewer('/api/platform/retention')).status === 403);
+}
+
+section('The scheduled door: shut without a secret, shut with the wrong one');
+{
+  // The serverless deployment has no timer, so the policy only runs if
+  // something calls it — and Vercel's own docs are explicit that a scheduled
+  // path is a public URL. This is the guard on that URL.
+  const call = (headers = {}) => fetch(`${API}/api/cron/retention`, { method: 'POST', headers });
+
+  // The harness runs the backend with no CRON_SECRET, which is itself the
+  // first case: unset must mean shut, not open.
+  const unset = await call();
+  check('with no CRON_SECRET the sweep is refused, not run unguarded',
+    unset.status === 503, String(unset.status));
+  check('…and it says why', /CRON_SECRET/.test(JSON.stringify(await unset.json())));
+
+  // The internal token is not a key to this door, and the cron secret is not
+  // a key to the internal one. Two doors, two secrets, neither widened.
+  const withInternal = await call({ 'x-internal-token': TOKEN });
+  check('the internal token does not open the cron door',
+    withInternal.status === 503, String(withInternal.status));
+
+  const cronAtInternal = await fetch(`${API}/api/internal/retention/sweep`, {
+    method: 'POST', headers: { authorization: 'Bearer anything' },
+  });
+  check('…and a bearer token does not open the internal one',
+    cronAtInternal.status === 401, String(cronAtInternal.status));
+}
+
+section('With a secret set, the schedule can run and nobody else can');
+{
+  // A second backend, started with CRON_SECRET, because the harness's own is
+  // deliberately without one.
+  const { spawn } = await import('node:child_process');
+  const secret = 'a-secret-only-the-scheduler-has';
+  const port = 4141;
+  const child = spawn('node', ['server.js'], {
+    cwd: new URL('../backend/', import.meta.url).pathname,
+    env: { ...process.env, PORT: String(port), CRON_SECRET: secret },
+    stdio: 'ignore',
+  });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 60; i += 1) {
+    try { await fetch(`${base}/api/health`); break; } catch { await sleep(250); }
+  }
+
+  const call = (headers) => fetch(`${base}/api/cron/retention`, { method: 'POST', headers });
+
+  check('no header at all is refused', (await call({})).status === 401);
+  check('the wrong secret is refused',
+    (await call({ authorization: 'Bearer not-the-secret' })).status === 401);
+  check('a bare secret without the Bearer word is refused',
+    (await call({ authorization: secret })).status === 401);
+  // Same length, one character different — the comparison is timing-safe, and
+  // a length-only check would let this through.
+  check('a near miss of the same length is refused',
+    (await call({ authorization: `Bearer ${secret.slice(0, -1)}X` })).status === 401);
+
+  const ok = await call({ authorization: `Bearer ${secret}` });
+  check('the scheduler itself gets through', ok.status === 200, String(ok.status));
+  const body = await ok.json();
+  check('…and is told what was swept', body.ok === true && typeof body.swept === 'object');
+
+  child.kill();
 }
 
 section('The written policy and the code are the same list');

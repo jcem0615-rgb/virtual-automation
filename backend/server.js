@@ -3835,6 +3835,52 @@ app.use('/api/internal', (req, _res, next) => {
 });
 
 /**
+ * The scheduled sweep, for a host where nothing holds a timer.
+ *
+ * Its own door rather than a second credential on `/api/internal/*`, because
+ * what arrives is a scheduler and not n8n: Vercel sends
+ * `Authorization: Bearer $CRON_SECRET` and nothing else, and teaching the
+ * internal middleware to accept that would hand every internal route a
+ * second key. This one path, one secret, and the same `sweepRetention()` the
+ * hourly timer calls — there is still one implementation of the policy.
+ *
+ * Three things worth keeping:
+ *
+ *   * **Unset means shut.** With no `CRON_SECRET` the route refuses rather
+ *     than running unauthenticated, which is the same reasoning as the setup
+ *     route refusing the development token: a guard with no value is not a
+ *     guard, and Vercel's own documentation is explicit that a scheduled path
+ *     is a public URL. The sweep then does not run, loudly, in the schedule
+ *     log — which is the failure you want, because the other way round is a
+ *     stranger being able to run it.
+ *   * **Timing-safe.** `secretsMatch()`, not `===`.
+ *   * **A failed rule is a failed run.** The internal route answers 200 with
+ *     `ok: false` because a person is reading it. Nobody reads this one, so a
+ *     rule that failed has to come back as a 500 or it is a green tick over a
+ *     policy that did not run.
+ *
+ * POST because that is what a Vercel path schedule sends by default.
+ */
+app.post('/api/cron/retention', wrap(async (req, res) => {
+  const secret = process.env.CRON_SECRET ?? '';
+  if (!secret) {
+    throw new HttpError(503, 'this deployment has no CRON_SECRET set, so the '
+      + 'scheduled sweep is refused rather than run unauthenticated');
+  }
+  if (!secretsMatch(req.get('authorization'), `Bearer ${secret}`)) {
+    throw new HttpError(401, 'bad or missing cron authorization');
+  }
+
+  const { swept, failures } = await sweepRetention(q);
+  if (failures.length) {
+    // Visible as a failed run rather than a green tick over a policy that
+    // only half happened.
+    return res.status(500).json({ ok: false, swept, failures });
+  }
+  return res.json({ ok: true, swept });
+}));
+
+/**
  * Run the sweep now.
  *
  * It lives under `/api/internal/*` because the deployment that needs it is

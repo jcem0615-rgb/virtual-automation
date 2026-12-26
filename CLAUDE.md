@@ -37,7 +37,7 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
-| `tests/` | 644 checks against a real Postgres. `./up.sh` runs the lot. |
+| `tests/` | 654 checks against a real Postgres. `./up.sh` runs the lot. |
 | `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`, `sync-headers.js`, `write-data-policy.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
@@ -109,7 +109,7 @@ Schema changes do not re-apply to an existing volume. Either run the SQL by hand
 (`docker compose exec -T postgres psql -U office -d virtual_office < database/schema.sql`)
 or reset with `docker compose down -v`.
 
-**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 644 checks: it stands up
+**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 654 checks: it stands up
 its own Postgres on 5433, applies the schema and seed, starts the backend against mock
 platforms and runs each suite. `./up.sh gate.mjs` runs one. `tests/README.md` says what
 each covers and, as importantly, what they do not prove.
@@ -419,13 +419,25 @@ things stood in for are the outside world.
   cannot then be approved. The sweep also NULLs an image on any resolved row as
   a safety net — it should never find one, and the cost of being wrong about
   that is a passport sitting in a database.
-- **The sweep runs on a timer where there is one, and is a route where there is
-  not.** Hourly in a process that stays alive; `POST /api/internal/retention/sweep`
-  for a serverless host, where an interval inside a frozen instance fires
-  somewhere between never and at random. It is under `/api/internal/*` so it
-  takes the token — and note that the route has to be **registered after** the
-  token middleware, not merely written under that path, or it is reachable by
-  anyone.
+- **One sweep, three callers, two doors.** `sweepRetention()` is the only
+  implementation. An hourly timer calls it where a process stays alive; on a
+  serverless host, where an interval inside a frozen instance fires somewhere
+  between never and at random, `vercel.json` declares a daily **schedule**
+  against `POST /api/cron/retention`; and `POST /api/internal/retention/sweep`
+  is the same thing for n8n or a person. The internal route takes the internal
+  token and the cron route takes `Authorization: Bearer $CRON_SECRET`, and
+  **neither secret opens the other's door** — teaching the internal middleware
+  to accept a bearer token would hand every internal route a second key. Two
+  things that are easy to get wrong here: an internal route has to be
+  **registered after** the token middleware, not merely written under that
+  path, or it is reachable by anyone; and the cron route **refuses with 503
+  when `CRON_SECRET` is unset** rather than running unguarded, because Vercel's
+  own documentation is explicit that a scheduled path is a public URL. The
+  honest consequence is that a serverless deployment with no `CRON_SECRET`
+  enforces none of the policy, so `preflight.js` warns about it by name.
+  `schedules` rather than the legacy `crons`, and not both: Vercel's docs warn
+  that keeping both runs the route twice. Daily rather than hourly because
+  hourly needs a paid plan and every period here is measured in days.
 - **The operator reads the policy, not the data.** `GET /api/platform/retention`
   returns the rules and counts of the app's own housekeeping rows — how many
   sessions are open, how many identity documents are sitting there. No business,
@@ -1224,8 +1236,10 @@ queue updates a few seconds late instead of instantly, and that is the whole of
 the difference; see the `SERVERLESS` rules above. Two things genuinely do not
 work there and must not be sold as if they do: `/uploads` is not served, because
 only `/api/*` reaches the function and the filesystem does not survive the
-request anyway, so product photos need Vercel Blob or a container; and nothing
-schedules anything, so the daily record and any cron belong elsewhere.
+request anyway, so product photos need Vercel Blob or a container; and the
+daily record still has nothing calling it. Retention is the exception and the
+pattern to copy: `vercel.json` declares a `schedules` entry against a route
+that checks `CRON_SECRET`.
 
 `scripts/migrate.js` applies `schema.sql` for hosts that give you no shell to run
 `psql` from; running it on every boot is safe for the same reason the schema can

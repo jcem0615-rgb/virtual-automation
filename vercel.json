@@ -104,5 +104,11 @@
         }
       ]
     }
-  ]
+  ],
+  "schedules": {
+    "retention": {
+      "schedule": "17 19 * * *",
+      "path": "/api/cron/retention"
+    }
+  }
 }

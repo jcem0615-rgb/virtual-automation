@@ -40,6 +40,21 @@ if (!process.env.INTERNAL_TOKEN || process.env.INTERNAL_TOKEN === 'dev-internal-
     + 'credentials with it. Set it to something random.');
 } else good('INTERNAL_TOKEN has been changed from the default');
 
+// The retention policy only runs if something runs it. A host with a live
+// process has the hourly timer; a serverless one has only the schedule, and
+// the schedule needs this secret or the route refuses it.
+const serverless = process.env.SERVERLESS === 'true' || Boolean(process.env.VERCEL);
+if (serverless && !process.env.CRON_SECRET) {
+  warn('CRON_SECRET is not set, so the scheduled retention sweep will not run',
+    'Nothing on this host holds a timer, so vercel.json\'s schedule is the only '
+    + 'thing that applies the policy — and /api/cron/retention refuses without '
+    + 'this rather than running for anyone who finds the URL. Set it to '
+    + 'something random (16+ characters). Identity documents on undecided '
+    + 'reset requests are what stop expiring without it.');
+} else if (serverless) {
+  good('CRON_SECRET is set, so the scheduled retention sweep can run');
+}
+
 if (process.env.COOKIE_SECURE === 'false' || !process.env.COOKIE_SECURE) {
   warn('COOKIE_SECURE is off',
     'Fine over http on your own machine. Over the internet the session '
