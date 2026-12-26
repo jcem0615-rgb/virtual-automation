@@ -8,7 +8,7 @@ SUITES="$@"
 [ -z "$SUITES" ] && SUITES="gate.mjs owner.mjs ownership.mjs closing.mjs \
   workflow.mjs memory.mjs customers.mjs password.mjs handover.mjs \
   markets.mjs send.mjs \
-  desk.mjs setup.mjs tls.mjs"
+  desk.mjs setup.mjs tls.mjs security.mjs retention.mjs pwa.mjs"
 total_pass=0; total_fail=0; failed_suites=""
 for s in $SUITES; do
   echo ""; echo "═══ $s ═══"

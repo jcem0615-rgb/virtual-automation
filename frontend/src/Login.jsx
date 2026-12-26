@@ -1,6 +1,7 @@
 // Sign-in. Accounts are created by an operator with
 // `npm run create-user` in backend/, so there is no sign-up link here.
 import { useState } from 'react';
+import { useOnline } from './pwa.js';
 import { api } from './api.js';
 import ForgotDialog from './components/ForgotDialog.jsx';
 
@@ -26,9 +27,19 @@ export default function Login({ onSignedIn }) {
     }
   };
 
+  const online = useOnline();
+
   return (
     <div className="flex min-h-full items-center justify-center bg-slate-950 p-4">
       <div className="w-full max-w-sm">
+        {/* Offline, a sign-in fails exactly like a wrong password does — same
+            spinner, same red line — and somebody retypes a password they had
+            right. Say which it is before they try. */}
+        {!online && (
+          <p className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-center text-xs text-amber-200">
+            You are offline. Signing in needs a connection.
+          </p>
+        )}
         <h1 className="text-center text-2xl font-semibold text-slate-100">
           Virtual <span className="text-amber-400">Office</span>
         </h1>

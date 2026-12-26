@@ -10,6 +10,8 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
+import { securityHeaders } from './security.js';
+import { sweepRetention, describePolicy } from './retention.js';
 import { Server as SocketServer } from 'socket.io';
 import {
   q, tx, listen, closePool, assertReachable, describeSsl,
@@ -38,7 +40,7 @@ import { registerLive } from './live.js';
 import {
   COOKIE_NAME, readCookie, resolveSession, requireUser, scopeFor,
   authenticate, createSession, destroySession, setSessionCookie,
-  clearSessionCookie, secretsMatch, purgeExpiredSessions,
+  clearSessionCookie, secretsMatch,
   roleFor, requireOwner, requirePlatformOwner, createUser, grantBusiness,
   revokeBusiness, setUserActive, dropSessions,
   hashPassword, verifyPassword, destroyOtherSessions,
@@ -71,7 +73,30 @@ const N8N_MARKETING_WEBHOOK_URL = process.env.N8N_MARKETING_WEBHOOK_URL ?? '';
 const app = express();
 
 // Behind nginx or any TLS terminator, so secure cookies and client IPs work.
+//
+// This is not cosmetic and the value matters more than whether it is set.
+// `req.ip` is what the sign-in throttle counts failures against, and
+// `X-Forwarded-For` is a header the *caller* can write — the proxy only
+// appends to it. So:
+//
+//   unset      req.ip is the proxy's own address, every request looks like it
+//              came from the same place, and the (email, ip) pair collapses
+//              to the email alone — the "anybody can lock anybody out" case
+//              the pair exists to avoid.
+//   true       express trusts the whole chain and takes the LEFT-most entry,
+//              which is the one the caller wrote. An attacker rotates it and
+//              has no rate limit at all. Worse than unset, not better.
+//   1          trust one hop: the address the proxy in front actually saw,
+//              whatever the caller claimed before it. This is the one you want
+//              behind exactly one proxy, which is Vercel, and nginx.
+//
+// TRUST_PROXY still overrides for a deployment with a different number of
+// hops; set it to the count, not to `true`.
 if (process.env.TRUST_PROXY) app.set('trust proxy', process.env.TRUST_PROXY);
+else if (SERVERLESS) app.set('trust proxy', 1);
+
+// First, so that a 404, a 500 and a refused upload all carry them too.
+app.use(securityHeaders());
 
 // Same-origin by default: in the container nginx serves the dashboard and
 // proxies /api, so no cross-origin access is needed. Set CORS_ORIGIN only if
@@ -3390,6 +3415,34 @@ app.post('/api/platform/businesses', wrap(async (req, res) => {
 
 /** The queue. The ID image is never in this payload — only whether there is
  *  one — so a list of requests is not a list of passports. */
+/**
+ * What this deployment keeps and for how long.
+ *
+ * Activity, not content: the policy is the same on every floor and names no
+ * business, no customer and no draft, so it does not touch the promise the
+ * portal makes on screen. The counts are row counts of the app's own
+ * housekeeping tables — how many sessions are open, how many requests are
+ * waiting — and not of anybody's work.
+ */
+app.get('/api/platform/retention', wrap(async (req, res) => {
+  const { rows } = await q(`
+    SELECT
+      (SELECT count(*) FROM sessions)                                        AS sessions,
+      (SELECT count(*) FROM sessions WHERE expires_at < now())               AS sessions_lapsed,
+      (SELECT count(*) FROM connect_states WHERE expires_at < now())         AS connects_spent,
+      (SELECT count(*) FROM login_attempts)                                  AS throttle_rows,
+      (SELECT count(*) FROM password_reset_requests WHERE status = 'OPEN')   AS resets_open,
+      (SELECT count(*) FROM password_reset_requests
+        WHERE status = 'OPEN' AND id_image IS NOT NULL)                      AS ids_held,
+      (SELECT count(*) FROM password_reset_requests WHERE status <> 'OPEN')  AS resets_resolved,
+      (SELECT count(*) FROM password_reset_requests
+        WHERE status <> 'OPEN' AND id_image IS NOT NULL)                     AS ids_orphaned,
+      (SELECT count(*) FROM action_logs)                                     AS logs,
+      (SELECT min(created_at) FROM action_logs)                              AS oldest_log
+  `);
+  res.json({ ok: true, policy: describePolicy(), held: rows[0] });
+}));
+
 app.get('/api/platform/reset-requests', wrap(async (req, res) => {
   const status = String(req.query.status ?? 'OPEN').toUpperCase();
   if (!['OPEN', 'APPROVED', 'REJECTED', 'ALL'].includes(status)) {
@@ -3780,6 +3833,23 @@ app.use('/api/internal', (req, _res, next) => {
   }
   next();
 });
+
+/**
+ * Run the sweep now.
+ *
+ * It lives under `/api/internal/*` because the deployment that needs it is
+ * the serverless one, where nothing holds a timer and the caller is a cron
+ * rather than a person — the same door n8n comes through. On a host with a
+ * process the hourly timer already does this and calling it is merely
+ * harmless.
+ */
+app.post('/api/internal/retention/sweep', wrap(async (req, res) => {
+  const { swept, failures } = await sweepRetention(q);
+  // A rule that failed is reported rather than thrown: the other rules did
+  // run, and a cron that sees a 500 learns nothing about which.
+  res.json({ ok: failures.length === 0, swept, failures });
+}));
+
 
 /** Claim a desk for a run. 423 if the agent is paused, which aborts the run. */
 /**
@@ -4671,7 +4741,14 @@ const stopListening = SERVERLESS ? null : listen('office_events', async (event) 
 // would fire somewhere between never and at random — the sweep belongs to a
 // process that actually stays running.
 const sessionSweep = SERVERLESS ? null : setInterval(() => {
-  purgeExpiredSessions().catch((err) => console.error('[auth] sweep failed:', err.message));
+  // The whole retention policy, not only the sessions it started as — see
+  // backend/retention.js. On serverless there is no process to hold a timer,
+  // so the same sweep is a route instead and something outside has to call it.
+  sweepRetention(q)
+    .then(({ failures }) => {
+      for (const why of failures) console.error('[retention] rule failed:', why);
+    })
+    .catch((err) => console.error('[retention] sweep failed:', err.message));
 }, 60 * 60 * 1000);
 sessionSweep?.unref();
 

@@ -105,6 +105,17 @@ CREATE INDEX IF NOT EXISTS action_logs_business_agent_idx
 -- Payloads stay tiny (ids only) — NOTIFY is capped at 8000 bytes and the
 -- backend needs the committed row anyway.
 
+-- Every function here pins its own `search_path`.
+--
+-- Without it a function resolves `agents` or `now()` against whatever
+-- search_path the *caller* happens to have set, so anybody who can create a
+-- table or an operator in a schema earlier on that path can decide what the
+-- body of a trigger actually does. None of these is SECURITY DEFINER, so the
+-- hijack would run as the caller rather than as the owner and the ceiling is
+-- low — but the fix costs one line each and removes the question. Postgres
+-- resolves `pg_catalog` first regardless; naming it is what stops a later
+-- edit from assuming otherwise.
+
 CREATE OR REPLACE FUNCTION notify_office_event() RETURNS trigger AS $fn$
 DECLARE
   row_record record;
@@ -118,14 +129,16 @@ BEGIN
   )::text);
   RETURN NULL;  -- AFTER trigger; return value is ignored
 END;
-$fn$ LANGUAGE plpgsql;
+$fn$ LANGUAGE plpgsql
+  SET search_path = pg_catalog, public;
 
 CREATE OR REPLACE FUNCTION touch_updated_at() RETURNS trigger AS $fn$
 BEGIN
   NEW.updated_at := now();
   RETURN NEW;
 END;
-$fn$ LANGUAGE plpgsql;
+$fn$ LANGUAGE plpgsql
+  SET search_path = pg_catalog, public;
 
 DROP TRIGGER IF EXISTS agents_touch_updated_at ON agents;
 CREATE TRIGGER agents_touch_updated_at
@@ -253,7 +266,8 @@ AS $fn$
     ('HR',         'People Agent',       'staff_violet', 760, 560),
     ('Security',   'Security Agent',     'staff_red',    972, 560),
     ('Secretary',  'Secretary',          'staff_cyan',   575, 200)
-$fn$ LANGUAGE sql IMMUTABLE;
+$fn$ LANGUAGE sql IMMUTABLE
+  SET search_path = pg_catalog, public;
 
 CREATE OR REPLACE FUNCTION provision_business_agents(p_business_id uuid)
 RETURNS integer AS $fn$
@@ -297,7 +311,8 @@ BEGIN
 
   RETURN inserted;
 END;
-$fn$ LANGUAGE plpgsql;
+$fn$ LANGUAGE plpgsql
+  SET search_path = pg_catalog, public;
 
 -- ------------------------------------------------- one platform operator
 -- There is exactly one person who runs this deployment. Any extras from before
@@ -893,8 +908,12 @@ CREATE TABLE IF NOT EXISTS password_reset_requests (
   email         text NOT NULL,
   user_id       uuid REFERENCES users(id) ON DELETE CASCADE,
   business_id   uuid REFERENCES businesses(id) ON DELETE SET NULL,
+  -- EXPIRED is not a decision anybody made: it is what the retention sweep
+  -- writes when a request has sat unread long enough that holding somebody's
+  -- passport for it can no longer be justified. The image is dropped at the
+  -- same moment. See backend/retention.js.
   status        text NOT NULL DEFAULT 'OPEN'
-                CHECK (status IN ('OPEN', 'APPROVED', 'REJECTED')),
+                CHECK (status IN ('OPEN', 'APPROVED', 'REJECTED', 'EXPIRED')),
   note          text,                       -- what the person typed
   id_kind       text,                       -- "passport", "driver's licence"
   id_image      bytea,                      -- deleted the moment it is resolved
@@ -905,6 +924,17 @@ CREATE TABLE IF NOT EXISTS password_reset_requests (
   resolved_note text,
   created_at    timestamptz NOT NULL DEFAULT now()
 );
+
+-- Widen the status check on a database created before EXPIRED existed.
+-- CREATE TABLE IF NOT EXISTS does nothing to a table that is already there,
+-- so the constraint has to be replaced rather than redeclared.
+DO $resets$
+BEGIN
+  ALTER TABLE password_reset_requests DROP CONSTRAINT IF EXISTS password_reset_requests_status_check;
+  ALTER TABLE password_reset_requests ADD CONSTRAINT password_reset_requests_status_check
+    CHECK (status IN ('OPEN', 'APPROVED', 'REJECTED', 'EXPIRED'));
+END
+$resets$;
 
 CREATE INDEX IF NOT EXISTS reset_requests_open_idx
   ON password_reset_requests (created_at DESC) WHERE status = 'OPEN';
@@ -1387,7 +1417,8 @@ BEGIN
   GET DIAGNOSTICS inserted = ROW_COUNT;
   RETURN inserted;
 END;
-$fn$ LANGUAGE plpgsql;
+$fn$ LANGUAGE plpgsql
+  SET search_path = pg_catalog, public;
 
 -- A live claim is never COD: a link that is not paid simply expires.
 UPDATE payment_rules SET allow_cod = false WHERE platform = 'live' AND allow_cod;
@@ -1444,7 +1475,8 @@ BEGIN
   GET DIAGNOSTICS inserted = ROW_COUNT;
   RETURN inserted;
 END;
-$fn$ LANGUAGE plpgsql;
+$fn$ LANGUAGE plpgsql
+  SET search_path = pg_catalog, public;
 
 -- Floors that existed before this table did.
 SELECT provision_reply_rules(id) FROM businesses;

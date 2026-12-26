@@ -58,3 +58,49 @@ the first send on a newly connected shop.
 
 Nothing here covers the dashboard beyond the API it calls: there is no
 component or browser test.
+
+## security.mjs (44)
+
+The headers a browser is told to enforce, and the fact that all three servers
+agree about them. Express sends the policy on everything it serves — including
+a 404 and a 401, which are the error handler's rather than a route's. A
+photograph out of `/uploads` gets the sandbox policy instead, proven against a
+real file rather than a 404, because a missing file is answered by express's
+own finalhandler and would pass for the wrong reason. HSTS is withheld over
+plain http and recognised behind a proxy that terminated TLS. The last section
+runs `sync-headers.js --check`, which fails if `nginx.conf` or `vercel.json`
+has drifted from `backend/security.js`.
+
+**What it does not prove:** that the policy is survivable by the dashboard.
+That is a browser question. The answer came from building the app, serving it
+behind the real nginx config, signing in and watching the console for
+violations while the Phaser floor drew. This suite would pass just as happily
+with `unsafe-inline` in the policy, so if you loosen it, check it in a browser.
+
+## retention.mjs (43)
+
+What is kept and what the sweep may take. The first section is the one that
+matters: it ages every business table by five years, runs the sweep, and counts
+the rows before and after — because the difference between retention and data
+loss is whether a sweep can reach a seller's books. The rest covers the
+housekeeping rows going when they should and not before, an identity document
+expiring off an undecided request, a decided request keeping the record and not
+the document, and who may read the policy or run the sweep.
+
+**What it does not prove:** that anything calls the sweep on the serverless
+deployment. There is no cron there — that is listed in the known gaps, and the
+route exists for something outside to call.
+
+## pwa.mjs (32)
+
+Static checks on the installable app: every file the manifest names is on disk,
+every declared size is the file's real size read out of the PNG header, each
+shortcut names a tab the app actually has, the worker still refuses to cache
+the API, and no component has grown an inline `style={{…}}` that the CSP would
+block.
+
+**What it does not prove:** any of the behaviour. The worker taking control, the
+install prompt, the update banner, the offline bar and a shortcut landing on the
+right tab were all verified by driving the built app in a browser behind the
+real nginx config. Nothing in the harness has a browser, so re-check those by
+hand after changing `pwa.js` or `sw.js`.

@@ -27,6 +27,7 @@ import SubscriptionCard from './components/SubscriptionCard.jsx';
 import SalesPanel from './components/SalesPanel.jsx';
 import LivePanel from './components/LivePanel.jsx';
 import DesksPanel from './components/DesksPanel.jsx';
+import AppBanners from './components/AppBanners.jsx';
 
 // Realtime off is for a host that cannot keep a process alive. The socket is
 // then never opened at all, rather than retried for ever against a port that
@@ -81,7 +82,13 @@ export default function App() {
   const [changingPassword, setChangingPassword] = useState(false);
   // On a phone the dashboard is a set of tabs rather than one long scroll:
   // the queue is what the app is for, so that is where it opens.
-  const [tab, setTab] = useState('queue');
+  // Opens on Queue, because approving is what the app is for — unless a
+  // home-screen shortcut asked for somewhere else. The manifest's shortcuts
+  // are plain URLs, so this is the only thing that makes them land anywhere.
+  const [tab, setTab] = useState(() => {
+    const asked = new URLSearchParams(window.location.search).get('tab');
+    return TABS.some((t) => t.key === asked) ? asked : 'queue';
+  });
   // Bumped whenever a row anywhere in a collection changes, so the panels that
   // read their own data know to look again. The socket says which collection
   // moved; the panel refetches and gets the committed row, never a guess.
@@ -350,8 +357,7 @@ export default function App() {
   return (
     <div className="min-h-full bg-slate-950">
       <header
-        className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/95 backdrop-blur"
-        style={{ paddingTop: 'env(safe-area-inset-top)' }}
+        className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/95 backdrop-blur pt-[env(safe-area-inset-top)]"
       >
         <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 px-3 py-2 sm:gap-4 sm:px-4 sm:py-3">
           <h1 className="shrink-0 text-base font-semibold text-slate-100 sm:text-lg">
@@ -425,6 +431,10 @@ export default function App() {
         </div>
       </header>
 
+      {/* Offline, a newer version, an offer to install. One strip rather than
+          three dialogs: none of them is worth interrupting an approval for. */}
+      <AppBanners />
+
       {error && (
         <p className="mx-auto max-w-7xl px-4 pt-3 text-sm text-red-300">{error}</p>
       )}
@@ -445,8 +455,7 @@ export default function App() {
           so the canvas's own measured width would hold the column open and the
           page could never narrow again. */}
       <main
-        className="mx-auto grid max-w-7xl grid-cols-1 gap-4 px-3 py-3 sm:px-4 sm:py-4 lg:grid-cols-[minmax(0,1fr)_340px]"
-        style={{ paddingBottom: 'calc(env(safe-area-inset-bottom) + 72px)' }}
+        className="mx-auto grid max-w-7xl grid-cols-1 gap-4 px-3 py-3 sm:px-4 sm:py-4 lg:grid-cols-[minmax(0,1fr)_340px] pb-[calc(env(safe-area-inset-bottom)+72px)]"
       >
         <section className="min-w-0 space-y-4">
           <div className={`min-w-0 space-y-2 ${onTab('floor')}`}>
@@ -667,8 +676,7 @@ export default function App() {
       {/* The tab bar. Phone only — a wide screen shows every section at once,
           so there is nothing to switch between. */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-800 bg-slate-950/95 backdrop-blur lg:hidden"
-        style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-800 bg-slate-950/95 backdrop-blur lg:hidden pb-[env(safe-area-inset-bottom)]"
       >
         <div className="flex">
           {TABS.map((item) => {

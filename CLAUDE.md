@@ -23,6 +23,8 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/db.js` | pg pool, `tx()` helper, reconnecting LISTEN client. |
 | `backend/auth.js` | scrypt passwords, Postgres-backed sessions, tenant scope. |
 | `backend/secrets.js` | AES-256-GCM for marketplace credentials. Never serves a value. |
+| `backend/security.js` | The headers a browser is told to enforce. One source for three servers. |
+| `backend/retention.js` | What is kept, for how long, and the sweep that enforces it. |
 | `backend/oauth.js` | Connecting a shop by authorising on the marketplace. |
 | `backend/commerce.js` | The inbox, orders, payments and payouts. |
 | `backend/uploads.js` | Product photos off the device, and the folder they are served from. |
@@ -35,8 +37,8 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `backend/model.js` | The one call to a language model. OpenAI-shaped, so Ollama too. |
 | `backend/desks.js` | A desk doing a job in-process, when there is no n8n to do it. |
 | `backend/senders.js` | Getting an approved thing out, when there is no n8n to send it. |
-| `tests/` | 525 checks against a real Postgres. `./up.sh` runs the lot. |
-| `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`. There is no sign-up page. |
+| `tests/` | 644 checks against a real Postgres. `./up.sh` runs the lot. |
+| `backend/scripts/` | `create-user.js`, `reset-password.js`, `transfer-owner.js`, `preflight.js`, `sync-headers.js`, `write-data-policy.js`. There is no sign-up page. |
 | `frontend/src/Login.jsx` | Email + password form. |
 | `frontend/src/ControlRoom.jsx` | Platform operator's portal. Activity only, never content. |
 | `frontend/src/components/PostsPanel.jsx` | Social posts, per-platform filter, editing. |
@@ -55,7 +57,11 @@ reply promised nothing". Do not quietly widen that to another kind of outbound w
 | `frontend/src/components/ForgotDialog.jsx` | "I cannot get in": an ID, to one person, deleted when they decide. |
 | `frontend/src/components/PasswordDialog.jsx` | Changing your own password. The only way to, on a host with no shell. |
 | `frontend/src/components/SubscriptionCard.jsx` | What this floor pays. Owner-only; read-only. |
-| `frontend/public/` | PWA manifest, service worker and icons. |
+| `frontend/public/` | PWA manifest, service worker, icons and install screenshots. |
+| `frontend/src/pwa.js` | Installing, updating, and knowing there is no network. |
+| `frontend/src/components/AppBanners.jsx` | Offline, a newer version, an offer to install. |
+| `frontend/nginx.conf` | The container's dashboard, and `security-headers.conf` beside it. |
+| `docs/DATA.md` | What this deployment holds. Generated from the policy. |
 | `frontend/src/App.jsx` | Header filter, pending list, state, socket wiring. |
 | `frontend/src/components/VirtualOfficeCanvas.jsx` | Phaser scene (office floor, avatars). |
 | `frontend/src/components/ApprovalModal.jsx` | Approve / Reject / Emergency Pause. |
@@ -103,7 +109,7 @@ Schema changes do not re-apply to an existing volume. Either run the SQL by hand
 (`docker compose exec -T postgres psql -U office -d virtual_office < database/schema.sql`)
 or reset with `docker compose down -v`.
 
-**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 525 checks: it stands up
+**The suites are in `tests/`.** `cd tests && ./up.sh` runs all 644 checks: it stands up
 its own Postgres on 5433, applies the schema and seed, starts the backend against mock
 platforms and runs each suite. `./up.sh gate.mjs` runs one. `tests/README.md` says what
 each covers and, as importantly, what they do not prove.
@@ -339,6 +345,92 @@ things stood in for are the outside world.
   read returns nothing for them. Reading a business's work means being granted an account
   on it. Keep it that way: adding a draft field to a platform response breaks the promise
   the portal makes on screen.
+- **One policy, three servers, and a generator because a copy drifts.** Express
+  serves `/api` and `/uploads`, nginx serves the built dashboard in the container,
+  and on Vercel the static host serves the shell while the function serves the
+  API. All three must send the same headers, and only express can import
+  `security.js` — so `backend/scripts/sync-headers.js` writes
+  `frontend/security-headers.conf` and the `headers` block of `vercel.json` from
+  it, and `tests/security.mjs` runs that generator with `--check` and fails if
+  either has been edited by hand. The nginx half is an include rather than a
+  block for a reason that catches everybody once: **an `add_header` anywhere in
+  a `location` discards every `add_header` inherited from `server`**, so before
+  this the `/assets/`, `/index.html` and `/sw.js` locations — each of which sets
+  its own Cache-Control — were served with no security headers at all.
+- **The CSP has no `unsafe-inline`, and keeping it that way is a constraint on
+  the dashboard.** Every script is a hashed file out of the Vite build and
+  there is no `dangerouslySetInnerHTML` anywhere, so `script-src 'self'` costs
+  nothing. `style-src 'self'` is the one that needs care: a `style={{…}}` prop
+  is an inline style attribute and CSP blocks it, so the three places that
+  needed `env(safe-area-inset-*)` use Tailwind arbitrary values
+  (`pt-[env(safe-area-inset-top)]`) and are real classes in the stylesheet.
+  `tests/pwa.mjs` fails on any component that adds one back, because the
+  alternative is `unsafe-inline` for the whole app, which gives up most of what
+  the policy is for. The loose ends are deliberate and narrow: `img-src` takes
+  `https:` because a product photo can be hosted wherever a seller pasted it,
+  `data:`/`blob:` because a photo is previewed before upload, and `connect-src`
+  takes `ws:`/`wss:` for the socket. **Verify a loosened policy in a browser**,
+  not against the suite — the suite would pass just as happily with
+  `unsafe-inline` in it.
+- **An uploaded photograph is served under a policy of its own.** `/uploads` is
+  open to anyone holding the random filename, because a marketplace fetching the
+  picture carries no session and never will. So a file served from this origin
+  gets `default-src 'none'; sandbox` and `Cross-Origin-Resource-Policy:
+  cross-origin` — it may be fetched by Shopee, which is the point, and it can
+  never act as part of the app. `sniff()` already refuses anything that is not a
+  raster photograph, so an SVG with a script in it cannot get in; the sandbox is
+  the belt to that pair of braces.
+- **HSTS goes on only over TLS, and `trust proxy` is what makes that true.**
+  Sent over plain http it is ignored, so a developer on `localhost` would simply
+  be told to pin https for two years on every port they ever serve from that
+  host. `overTls()` reads `req.secure`, which reads `trust proxy` — and that
+  setting is not cosmetic elsewhere either: **`req.ip` is what the sign-in
+  throttle counts failures against** — and `X-Forwarded-For` is a header the
+  *caller* writes, which the proxy only appends to. So the value matters more
+  than whether it is set, and the obvious one is the wrong one:
+  **`trust proxy: true` makes express take the left-most entry, which is
+  whatever the caller typed** — rotate it and there is no rate limit at all,
+  which is worse than leaving it unset. Unset is merely blunt: every request
+  looks like it came from the proxy, so the `(email, ip)` pair collapses to the
+  email alone and anybody can lock anybody else out. `1` is the answer behind
+  exactly one proxy — Vercel, or nginx — because it resolves to the address the
+  proxy actually saw. Serverless defaults to `1`, `TRUST_PROXY` overrides with a
+  hop count, and `tests/security.mjs` asserts both halves against the shipped
+  express rather than describing them.
+- **Retention never touches a business's own records.** Orders, messages,
+  conversations, products, posts, notes, approvals, memory and customers are the
+  seller's books; `closed_at` exists precisely so that shutting an office keeps
+  them, and a sweep that aged them out would undo that quietly and on a timer.
+  `backend/retention.js` holds only *operational* rows, and `tests/retention.mjs`
+  ages every one of those tables by five years and counts them before and after
+  — that section is what fails if somebody later adds a rule to save space.
+- **A period of zero means keep, not delete.** `now() - interval '0 days'` is
+  now, so a rule that read its period literally would empty the table. Each
+  configurable rule's `sql()` returns `null` when the period is 0, which is how
+  `RETAIN_LOGS_DAYS=0` means "keep indefinitely". There is a test for each.
+- **An identity document does not outlive the decision it was for — including
+  the decision nobody makes.** `approve` and `reject` both NULL the image, which
+  was always true. What was missing is that a request nobody gets round to
+  deciding kept a photograph of somebody's passport indefinitely, not by anyone's
+  decision but by the absence of one. After `RETAIN_OPEN_ID_DAYS` it expires: the
+  image is dropped, the row reads `EXPIRED` and says why, and the person files
+  again. `EXPIRED` is a status the sweep writes and nobody else does, and
+  `approve` already refuses anything that is not `OPEN`, so an expired request
+  cannot then be approved. The sweep also NULLs an image on any resolved row as
+  a safety net — it should never find one, and the cost of being wrong about
+  that is a passport sitting in a database.
+- **The sweep runs on a timer where there is one, and is a route where there is
+  not.** Hourly in a process that stays alive; `POST /api/internal/retention/sweep`
+  for a serverless host, where an interval inside a frozen instance fires
+  somewhere between never and at random. It is under `/api/internal/*` so it
+  takes the token — and note that the route has to be **registered after** the
+  token middleware, not merely written under that path, or it is reachable by
+  anyone.
+- **The operator reads the policy, not the data.** `GET /api/platform/retention`
+  returns the rules and counts of the app's own housekeeping rows — how many
+  sessions are open, how many identity documents are sitting there. No business,
+  no customer, no draft, so the portal's promise is intact.
+
 - **Authentication is not optional.** Everything under `/api` needs a session cookie
   except `/api/health` and `/api/auth/*`. Sockets verify the same cookie in `io.use()`.
   A write also re-checks the business in its own `WHERE … AND business_id = ANY($n)`, so
@@ -1078,6 +1170,25 @@ things stood in for are the outside world.
   — a stale approval queue is worse than no app. Bump `VERSION` in it when the shell
   changes. Phaser runs with `expandParent: false`, or it widens its host div and pushes
   the page sideways on a phone.
+- **The app says three things about itself, all in one strip.** `AppBanners.jsx`:
+  you are offline, there is a newer version, and this can be installed. None is
+  worth a dialog mid-approval. Two details are easy to get wrong and both have a
+  comment on them. The worker calls `clients.claim()`, which fires
+  `controllerchange` on the **first** registration too — so a first-time visitor
+  would be told their brand-new app was out of date; having had a controller when
+  the page loaded is what tells an update from an arrival. And `beforeinstallprompt`
+  is single-use and Safari never fires it, so iOS gets the Share-sheet wording
+  instead of a button that could not work.
+- **A manifest that names a missing file fails silently.** Chrome refuses to offer
+  an install at all if an icon 404s, and says nothing about why — so the symptom is
+  that the install bar never appears for anybody, months later. `tests/pwa.mjs`
+  checks every icon, screenshot and shortcut icon is on disk and that each declared
+  size is the file's real size, read out of the PNG header.
+- **A shortcut is a plain URL, so something has to read it.** The manifest's
+  shortcuts are `/?tab=queue` and friends, and the only thing making them land
+  anywhere is `App.jsx` reading `?tab=` into its initial state. Remove that and all
+  three quietly open the same screen; the suite checks each shortcut names a tab
+  that exists.
 - Currency is PHP; timezone defaults to `Asia/Manila`.
 
 ## Before a deployment is used for real
@@ -1154,8 +1265,10 @@ deployment change; it is faster than finding out from a customer.
   was `WORKING` still reads that way when it is restored. Settling them on suspend would
   lose the link to any `AWAITING_APPROVAL` draft, so it is left alone for now.
 - The service worker caches the shell only. The dashboard needs the network, so opening
-  the installed app offline gets the chrome and a failed session check, not a usable
-  queue. Offline review would need the approvals cached, which is a product decision.
+  the installed app offline gets the chrome and an amber bar saying so, not a usable
+  queue. That is now at least honest — the bar says nothing is being refreshed and an
+  approval will not reach anyone — but it is still not offline review, which would need
+  the approvals cached, and that is a product decision rather than a refactor.
 - There is still no password *reset* — only a change, which needs the current one. Somebody
   who has genuinely forgotten theirs needs `scripts/reset-password.js` and a shell, or
   somebody with database access. A real reset means email, and there is none in the stack.
